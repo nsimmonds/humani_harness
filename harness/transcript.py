@@ -144,7 +144,66 @@ class TranscriptStore:
                         "is_error": ev.payload.get("is_error", False),
                     }
                 )
-        return messages
+        return heal_orphan_tool_calls(messages)
+
+
+_ORPHAN_PLACEHOLDER = "[harness: tool call did not complete; synthetic placeholder]"
+
+
+def heal_orphan_tool_calls(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Insert a synthetic tool_result for any tool_use that isn't followed by
+    a matching tool_result.
+
+    Anthropic refuses a transcript where a `tool_use` block has no
+    corresponding `tool_result` right after:
+
+        400 messages.N: `tool_use` ids were found without `tool_result`
+        blocks immediately after
+
+    That can happen if the dispatch loop was interrupted (Ctrl-C, OS error,
+    a bug in a tool handler) between appending the assistant turn and
+    appending its tool_results. Rather than refusing to continue, we patch
+    the in-memory message list so the wire payload is valid; the transcript
+    on disk is left untouched (append-only invariant preserved).
+
+    Walks the list left-to-right. For each assistant message with tool_calls,
+    collect the ids of tool-role messages that follow (until the next
+    non-tool message). Any tool_call id not seen in that run gets a
+    synthetic tool_result appended at the end of the run.
+    """
+    out: list[dict[str, Any]] = []
+    i = 0
+    while i < len(messages):
+        m = messages[i]
+        out.append(m)
+        if m.get("role") != "assistant" or not m.get("tool_calls"):
+            i += 1
+            continue
+
+        tool_calls = m["tool_calls"] or []
+        expected: list[tuple[str, str]] = [
+            (tc["id"], tc.get("name", "")) for tc in tool_calls
+        ]
+        j = i + 1
+        seen: set[str] = set()
+        while j < len(messages) and messages[j].get("role") == "tool":
+            out.append(messages[j])
+            seen.add(messages[j].get("tool_call_id", ""))
+            j += 1
+
+        for eid, ename in expected:
+            if eid not in seen:
+                out.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": eid,
+                        "name": ename,
+                        "content": _ORPHAN_PLACEHOLDER,
+                        "is_error": True,
+                    }
+                )
+        i = j
+    return out
 
 
 def fork_transcript(

@@ -184,5 +184,116 @@ class SmokeTest(unittest.TestCase):
             self.assertEqual(len(gem[2]["parts"]), 2)
 
 
+class OrphanToolUseHealing(unittest.TestCase):
+    """Anthropic refuses a transcript where a `tool_use` has no matching
+    `tool_result` right after. If the dispatch loop was interrupted between
+    writing the two, the on-disk JSONL is left broken -- we fix it up at
+    read time (and harden step() so new runs can't produce one)."""
+
+    def _write_orphan_transcript(self, path: Path) -> None:
+        """Simulate a run where the loop crashed between appending the
+        assistant tool_use and the tool_result. We fabricate the on-disk
+        JSONL directly instead of trying to crash step()."""
+        store = TranscriptStore(path, session_id="orphan")
+        store.append("turn", {"message": {"role": "user", "content": "do it"}})
+        store.append(
+            "turn",
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning": None,
+                    "tool_calls": [
+                        {"id": "call_1", "name": "run_command", "arguments": {"command": "ls"}},
+                        {"id": "call_2", "name": "read_file", "arguments": {"path": "x"}},
+                    ],
+                }
+            },
+            provider="anthropic",
+            model="claude-opus-4-7",
+        )
+        # Only one of the two tool_results made it to disk; call_2 is orphaned.
+        store.append(
+            "tool_result",
+            {"tool_call_id": "call_1", "name": "run_command",
+             "content": "ok", "is_error": False},
+            provider="anthropic",
+            model="claude-opus-4-7",
+        )
+        # Next user turn would normally be rejected because call_2 has no result.
+        store.append(
+            "turn", {"message": {"role": "user", "content": "keep going"}},
+        )
+
+    def test_active_messages_synthesizes_tool_result_for_orphan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "s.jsonl"
+            self._write_orphan_transcript(path)
+
+            msgs = TranscriptStore(path).active_messages(target_provider="anthropic")
+
+            # Order must be: user, assistant(tool_calls), tool(call_1),
+            # synthetic tool(call_2), user. No orphan tool_use left.
+            self.assertEqual(
+                [m.get("role") for m in msgs],
+                ["user", "assistant", "tool", "tool", "user"],
+            )
+            self.assertEqual(msgs[2]["tool_call_id"], "call_1")
+            self.assertEqual(msgs[3]["tool_call_id"], "call_2")
+            self.assertTrue(msgs[3]["is_error"])
+            self.assertIn("synthetic", msgs[3]["content"])
+
+    def test_healing_is_idempotent_with_no_orphans(self) -> None:
+        from harness.transcript import heal_orphan_tool_calls
+        messages = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "t1", "name": "run_command", "arguments": {}},
+            ]},
+            {"role": "tool", "tool_call_id": "t1", "name": "run_command",
+             "content": "x", "is_error": False},
+            {"role": "assistant", "content": "done", "tool_calls": []},
+        ]
+        self.assertEqual(heal_orphan_tool_calls(messages), messages)
+
+    def test_dispatch_error_still_appends_a_tool_result(self) -> None:
+        """When _dispatch_tool raises, step() must still write a tool_result
+        for every tool_call -- otherwise the on-disk transcript is the
+        source of a future 400."""
+        from harness.adapters.base import TurnResult, ToolCall
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = TranscriptStore(root / "s.jsonl", session_id="exc")
+            adapter = MockAdapter([
+                TurnResult(tool_calls=[ToolCall("call_x", "read_file", {"path": "nope"})]),
+                TurnResult(text="recovered"),
+            ])
+            loop = HarnessLoop(
+                repo_root=root,
+                adapter=adapter,
+                transcript=store,
+                rules_loader=RulesLoader(root),
+                runner=CommandRunner(root),
+            )
+            # Force the dispatcher to raise rather than return a neat error.
+            def boom(*a, **kw):
+                raise RuntimeError("simulated dispatch failure")
+            loop._dispatch_tool = boom  # type: ignore[assignment]
+
+            out = loop.step("try")
+            self.assertEqual(out, "recovered")
+
+            kinds_and_ids = [
+                (e.kind, e.payload.get("tool_call_id"))
+                for e in store.events()
+                if e.kind == "tool_result"
+            ]
+            self.assertEqual(kinds_and_ids, [("tool_result", "call_x")])
+            tr = [e for e in store.events() if e.kind == "tool_result"][0]
+            self.assertTrue(tr.payload["is_error"])
+            self.assertIn("simulated dispatch failure", tr.payload["content"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -97,6 +97,21 @@ class HarnessLoop:
         )
         return res
 
+    def _append_tool_result(
+        self, call_id: str, name: str, content: str, is_error: bool
+    ) -> None:
+        self.transcript.append(
+            "tool_result",
+            {
+                "tool_call_id": call_id,
+                "name": name,
+                "content": content,
+                "is_error": is_error,
+            },
+            provider=self.adapter.provider,
+            model=self.adapter.name,
+        )
+
     def _dispatch_tool(self, name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
         edit_name = self.adapter.edit_tool_spec()["name"]
 
@@ -186,18 +201,25 @@ class HarnessLoop:
                 return result.text
 
             for tc in result.tool_calls:
-                output, is_error = self._dispatch_tool(tc.name, tc.arguments)
-                self.transcript.append(
-                    "tool_result",
-                    {
-                        "tool_call_id": tc.id,
-                        "name": tc.name,
-                        "content": output,
-                        "is_error": is_error,
-                    },
-                    provider=self.adapter.provider,
-                    model=self.adapter.name,
-                )
+                # Every tool_use MUST be followed by a tool_result on disk --
+                # otherwise the next step() rebuilds a transcript the
+                # Anthropic API refuses ("tool_use ids were found without
+                # tool_result blocks immediately after"). Catch KI explicitly
+                # so a user Ctrl-C mid-dispatch still leaves a well-formed
+                # transcript before propagating.
+                try:
+                    output, is_error = self._dispatch_tool(tc.name, tc.arguments)
+                except KeyboardInterrupt:
+                    self._append_tool_result(
+                        tc.id, tc.name, "[interrupted by user]", True
+                    )
+                    raise
+                except Exception as exc:
+                    output = (
+                        f"[dispatch error: {type(exc).__name__}: {exc}]"
+                    )
+                    is_error = True
+                self._append_tool_result(tc.id, tc.name, output, is_error)
 
         self.transcript.append(
             "truncated",
