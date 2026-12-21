@@ -1,0 +1,626 @@
+"""Application-level glue: argparse, session paths, REPL loop, one-shot path.
+
+Lives under `harness/` so edits are picked up by `/reload` (except for the
+currently-executing REPL loop frame itself — see note in `run_repl`).
+
+`cli.py` is a thin shim that only wires argv to `run(args)` here.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import os
+import sys
+import threading
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable
+
+from . import reloader
+from .adapters.claude_cli_oracle import ClaudeCLIOracle
+from .core_loop import HarnessLoop
+from .progress import make_progress
+from .repl_input import backend_name, enable_line_editing
+from .rules_loader import RulesLoader
+from .sandbox import CommandRunner
+from .transcript import TranscriptStore, fork_transcript
+from .ui import Palette, supports_color
+
+
+DEFAULT_MODELS = {
+    "gemini": "gemini-helium",
+    "anthropic": "claude-opus-4-7",
+    "mock": "mock-1",
+    "claude-cli": "claude-cli",
+}
+
+
+# ---- Premium (`!!` prefix) configuration ----------------------------------
+#
+# The REPL recognizes `!!<prompt>` as a one-shot escalation to a stronger
+# model for a single `step()` call, then reverts to the session's normal
+# adapter. The target is configured via environment variables so model IDs
+# aren't hardcoded in the harness. If unset, `!!` falls back to the opus
+# default on the anthropic backend.
+#
+#   HUMANI_PREMIUM_BACKEND   (optional; default: current session backend)
+#   HUMANI_PREMIUM_MODEL     (optional; default: "claude-opus-4-7")
+
+
+def _premium_target(current_backend: str) -> tuple[str, str]:
+    backend = os.environ.get("HUMANI_PREMIUM_BACKEND") or current_backend
+    model = os.environ.get("HUMANI_PREMIUM_MODEL") or "claude-opus-4-7"
+    return backend, model
+
+
+SESSIONS_DIR = Path(".harness_sessions")
+
+
+# ---- Session paths --------------------------------------------------------
+
+
+def latest_session_path() -> Path | None:
+    candidates = [p for p in SESSIONS_DIR.glob("*.jsonl") if p.is_file()]
+    return max(candidates, key=lambda p: p.stat().st_mtime) if candidates else None
+
+
+def default_session_path(backend: str) -> Path:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    short = uuid.uuid4().hex[:6]
+    return SESSIONS_DIR / f"{stamp}-{backend}-{short}.jsonl"
+
+
+# ---- Small factories ------------------------------------------------------
+
+
+def build_palette(color_force: bool | None) -> Palette:
+    return Palette.make(supports_color(sys.stdout, force=color_force))
+
+
+def build_progress(color_force: bool | None):
+    """Progress stream goes to stderr so it doesn't pollute piped stdout."""
+    return make_progress(stream=sys.stderr, color=color_force)
+
+
+def make_approver(palette: Palette):
+    """Build an approval callback that colors the prompt per the palette."""
+
+    def _approve(command: str) -> bool:
+        header = palette.approval(f"[run_command] {command}")
+        prompt = palette.approval("Approve? [y/N]: ")
+        try:
+            ans = input(f"{header}\n{prompt}").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return False
+        return ans in ("y", "yes")
+
+    return _approve
+
+
+# ---- REPL state + per-command handlers ------------------------------------
+#
+# The REPL is structured as (a) a thin in-frame loop that reads a line and
+# delegates, and (b) module-level handler functions that implement each
+# command. The loop looks up the dispatcher via `sys.modules[__name__]` on
+# every iteration, so edits to any handler or the dispatcher itself are picked
+# up by `/reload` on the next prompt. Only the outermost `input()`-reading
+# frame in `run_repl` stays frozen between reloads.
+
+
+@dataclass
+class ReplState:
+    repo: Path
+    store: TranscriptStore
+    backend: str
+    model: str
+    palette: Palette
+    progress: Callable[[dict], None]
+    approve_fn: Callable[[str], bool] | None
+    loop: HarnessLoop
+
+
+# Dispatcher return values. Strings (not enums) so a reloaded dispatcher stays
+# compatible with the old loop frame's comparisons.
+_CONTINUE = "continue"
+_BREAK = "break"
+
+
+def dispatch_repl_command(state: ReplState, line: str) -> str:
+    """Route one REPL input line to a handler. Returns 'continue' or 'break'.
+
+    Prefix-based routing is intentionally simple so a reload replaces the
+    whole routing table atomically. Handlers do the actual work and are
+    looked up via module attribute access — reload-aware by construction.
+    """
+    if not line:
+        return _CONTINUE
+    if line in ("/quit", "/exit", "exit", "quit"):
+        return _BREAK
+
+    _self = sys.modules[__name__]
+    # `!!` must be checked before `!` — otherwise the single-bang shell path
+    # eats premium-prefixed prompts and tries to run them as commands.
+    if line.startswith("!!"):
+        rest = line[2:].lstrip()
+        if not rest:
+            print(state.palette.info("Usage: !!<prompt>  (one-shot premium model)"))
+        else:
+            _self.handle_prompt(state, rest, premium=True)
+    elif line.startswith("!"):
+        _self.handle_shell(state, line[1:].strip())
+    elif line == "/session":
+        _self.handle_session(state)
+    elif line == "/reload":
+        _self.handle_reload(state)
+    elif line.startswith("/model"):
+        _self.handle_model_switch(state, line)
+    elif line.startswith("/fork"):
+        _self.handle_fork(state, line)
+    elif line == "/reveal":
+        _self.handle_reveal(state)
+    else:
+        _self.handle_prompt(state, line)
+    return _CONTINUE
+
+
+def handle_shell(state: ReplState, cmd: str) -> None:
+    palette = state.palette
+    if not cmd:
+        print(palette.info(
+            "Usage: !<shell command>  (runs in the workspace root; output is shared with the model)"
+        ))
+        return
+    try:
+        res = state.loop.run_user_shell(cmd)
+    except Exception as exc:
+        print(palette.error(f"Shell failed: {exc}"))
+        return
+    # `!` output is passed through unchanged so colors from the CLI
+    # reach the user's terminal; only the model-facing render strips ANSI.
+    if res.stdout:
+        sys.stdout.write(res.stdout + ("" if res.stdout.endswith("\n") else "\n"))
+        sys.stdout.flush()
+    if res.stderr:
+        sys.stderr.write(res.stderr + ("" if res.stderr.endswith("\n") else "\n"))
+        sys.stderr.flush()
+    status = "timed out" if res.timed_out else f"exit {res.exit_code}"
+    tag = f"[{status}{', output truncated' if res.truncated else ''}]"
+    print(palette.shell_status(tag))
+
+
+def handle_session(state: ReplState) -> None:
+    print(state.palette.info(
+        f"session_id={state.store.session_id} path={state.store.path} "
+        f"events={len(state.store.events())}"
+    ))
+
+
+def handle_reload(state: ReplState) -> None:
+    palette = state.palette
+    try:
+        reloaded = reloader.reload_harness("harness")
+        new_loop = reloader.rebuild_loop(
+            state.repo,
+            state.store.path,
+            state.store.session_id,
+            state.backend,
+            state.model,
+            approve_command=state.approve_fn,
+            reload=False,
+        )
+        # `rebuild_loop` doesn't know about the progress formatter; reattach
+        # so the user keeps seeing live updates post-reload.
+        new_loop.on_event = state.progress
+        state.loop = new_loop
+        print(palette.ok(f"Reloaded {len(reloaded)} modules: {', '.join(reloaded)}"))
+    except Exception as exc:
+        print(palette.error(f"Reload failed: {exc}"))
+
+
+def handle_model_switch(state: ReplState, line: str) -> None:
+    palette = state.palette
+    parts = line.split()
+    if len(parts) < 2 or parts[1] not in ("gemini", "anthropic", "mock"):
+        print(palette.error("Usage: /model <gemini|anthropic|mock> [model_name]"))
+        return
+    state.backend = parts[1]
+    state.model = parts[2] if len(parts) >= 3 else DEFAULT_MODELS[state.backend]
+    try:
+        state.loop.switch_adapter(reloader.make_adapter(state.backend, state.model))
+        print(palette.ok(f"Switched adapter to {state.backend}:{state.model}"))
+    except Exception as exc:
+        print(palette.error(f"Switch failed: {exc}"))
+
+
+def handle_fork(state: ReplState, line: str) -> None:
+    palette = state.palette
+    parts = line.split(maxsplit=1)
+    event_id = parts[1] if len(parts) == 2 else None
+    try:
+        dest = fork_transcript(state.store.path, up_to_event_id=event_id)
+        print(palette.ok(f"Forked transcript -> {dest}"))
+    except Exception as exc:
+        print(palette.error(f"Fork failed: {exc}"))
+
+
+_LINEBREAK_TOKEN = "///"
+
+
+def handle_prompt(state: ReplState, line: str, *, premium: bool = False) -> None:
+    palette = state.palette
+    # User-facing multi-line convention: `///` becomes a real newline before
+    # the prompt is sent to the model. Lets you type structured prompts (e.g.
+    # paragraph + bullet list) at a single-line REPL without shelling out to
+    # an editor or configuring Shift+Enter handling in your terminal.
+    prompt = line.replace(_LINEBREAK_TOKEN, "\n")
+    try:
+        with _ctrlb_toggle(state.progress), _premium_swap(state, enabled=premium):
+            reply = state.loop.step(prompt)
+        print("\n" + palette.reply(reply))
+    except Exception as exc:
+        print("\n" + palette.error(f"Error: {exc}"))
+
+
+@contextlib.contextmanager
+def _premium_swap(state: ReplState, *, enabled: bool):
+    """For the duration of this block, swap `state.loop.adapter` to the
+    premium target (from HUMANI_PREMIUM_BACKEND / HUMANI_PREMIUM_MODEL).
+    No-op when `enabled` is False, when the target equals the current
+    backend+model, or when adapter construction fails. The swap is
+    try/finally-guarded so an exception in step() can't leave the loop
+    stuck on the premium adapter."""
+    if not enabled:
+        yield
+        return
+    target_backend, target_model = _premium_target(state.backend)
+    if target_backend == state.backend and target_model == state.model:
+        # Already on premium — nothing to swap. Still announce so the user
+        # knows the prefix was recognized.
+        if hasattr(state.progress, "__call__"):
+            state.progress({"kind": "premium", "provider": target_backend, "model": target_model})
+        yield
+        return
+    try:
+        premium_adapter = reloader.make_adapter(target_backend, target_model)
+    except Exception as exc:
+        print(state.palette.error(f"Premium swap failed to build adapter: {exc}"))
+        yield
+        return
+    if hasattr(state.progress, "__call__"):
+        state.progress({"kind": "premium", "provider": target_backend, "model": target_model})
+    saved_adapter = state.loop.adapter
+    state.loop.adapter = premium_adapter
+    try:
+        yield
+    finally:
+        state.loop.adapter = saved_adapter
+
+
+# ---- Live Ctrl-B scratchpad toggle (POSIX TTY only) -----------------------
+#
+# A previous version of this used `join(timeout=0.5)` + `TCSADRAIN` which left
+# zombie threads and pending stdin bytes that `input()` then ate as a phantom
+# line. This version is designed around those two failures:
+#
+#   * Self-pipe wakeup: the poller thread `select()`s on BOTH stdin and the
+#     read end of an os.pipe. Shutdown writes a byte to the pipe, so the
+#     select returns instantly — join() has NO timeout.
+#   * `TCSAFLUSH` on restore discards any bytes still buffered in the kernel's
+#     terminal input queue, so no stale keystrokes leak into the next input().
+#   * cbreak (not raw) mode keeps ISIG on, so Ctrl-C still raises
+#     KeyboardInterrupt in the main thread during model streaming.
+#
+# Known UX cost: with cbreak + the thread consuming bytes, any keystrokes
+# other than Ctrl-B typed during a model turn are silently swallowed. The
+# terminal does not echo them either. This is deliberate — the alternative
+# (letting them queue up in the OS buffer) is what caused the earlier bug.
+
+
+@contextlib.contextmanager
+def _ctrlb_toggle(progress):
+    """Capture Ctrl-B (`\\x02`) during a model turn and flip
+    `progress.reveal_scratch`. No-ops if stdin is not a TTY, if the progress
+    formatter doesn't expose a reveal toggle, or if termios is unavailable."""
+    if not (sys.stdin.isatty() and hasattr(progress, "toggle_reveal_scratch")):
+        yield
+        return
+    try:
+        import select
+        import termios
+        import tty
+    except ImportError:  # pragma: no cover - non-POSIX
+        yield
+        return
+
+    stdin_fd = sys.stdin.fileno()
+    try:
+        old_attrs = termios.tcgetattr(stdin_fd)
+    except termios.error:  # pragma: no cover - stdin is not a real terminal
+        yield
+        return
+
+    pipe_r, pipe_w = os.pipe()
+    tty.setcbreak(stdin_fd)
+
+    def _poll() -> None:
+        while True:
+            try:
+                r, _, _ = select.select([stdin_fd, pipe_r], [], [])
+            except (OSError, ValueError, InterruptedError):
+                return
+            if pipe_r in r:
+                return  # shutdown
+            if stdin_fd in r:
+                try:
+                    ch = os.read(stdin_fd, 1)
+                except OSError:
+                    return
+                if ch == b"\x02":  # Ctrl-B
+                    try:
+                        progress.toggle_reveal_scratch()
+                        label = "revealed" if progress.reveal_scratch else "collapsed"
+                        if hasattr(progress, "announce"):
+                            progress.announce(f"[scratchpad {label}]")
+                    except Exception:
+                        pass  # never let a display hiccup kill the thread
+
+    poller = threading.Thread(target=_poll, daemon=True, name="ctrlb-poller")
+    poller.start()
+    try:
+        yield
+    finally:
+        # Wake the poller unconditionally, then wait for it — no timeout,
+        # because the pipe write guarantees select() returns.
+        try:
+            os.write(pipe_w, b"x")
+        except OSError:
+            pass
+        poller.join()
+        # TCSAFLUSH discards pending input bytes so the next input() starts clean.
+        try:
+            termios.tcsetattr(stdin_fd, termios.TCSAFLUSH, old_attrs)
+        except termios.error:  # pragma: no cover
+            pass
+        for fd in (pipe_r, pipe_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def handle_reveal(state: ReplState) -> None:
+    """Toggle whether `<scratchpad>...</scratchpad>` content is streamed or
+    collapsed into a spinner. Takes effect on the next scratchpad span."""
+    palette = state.palette
+    progress = state.progress
+    if not hasattr(progress, "reveal_scratch"):
+        print(palette.info("Scratchpad reveal is not available for this progress mode."))
+        return
+    progress.reveal_scratch = not progress.reveal_scratch
+    state_label = "revealed" if progress.reveal_scratch else "collapsed"
+    print(palette.ok(f"Scratchpad is now {state_label}."))
+
+
+def _build_repl_state(
+    repo: Path,
+    session_path: Path,
+    backend: str,
+    model: str,
+    *,
+    auto_approve: bool,
+    palette: Palette,
+    color_force: bool | None,
+) -> ReplState:
+    store = TranscriptStore(session_path)
+    approve_fn = None if auto_approve else make_approver(palette)
+    progress = build_progress(color_force)
+    loop = HarnessLoop(
+        repo_root=repo,
+        adapter=reloader.make_adapter(backend, model),
+        transcript=store,
+        rules_loader=RulesLoader(repo),
+        runner=CommandRunner(repo),
+        approve_command=approve_fn,
+        on_event=progress,
+    )
+    return ReplState(
+        repo=repo,
+        store=store,
+        backend=backend,
+        model=model,
+        palette=palette,
+        progress=progress,
+        approve_fn=approve_fn,
+        loop=loop,
+    )
+
+
+def _print_repl_banner(state: ReplState, backend: str, model: str) -> None:
+    palette = state.palette
+    print(palette.banner(
+        f"humani_harness interactive mode | backend={backend} model={model}"
+    ))
+    print(palette.info(f"session={state.store.path} (id={state.store.session_id})"))
+    prior = len(state.store.events())
+    if prior:
+        print(palette.info(f"resumed: {prior} prior events in transcript"))
+
+
+def run_repl(
+    repo: Path,
+    session_path: Path,
+    backend: str,
+    model: str,
+    *,
+    auto_approve: bool,
+    palette: Palette,
+    color_force: bool | None,
+) -> None:
+    """Interactive loop.
+
+    The loop frame itself does not hot-swap on `/reload` — Python can't
+    replace a running function's bytecode. But every meaningful decision this
+    loop makes (routing, handler bodies, state construction, banner) is
+    delegated to module-level callables looked up via `sys.modules[__name__]`
+    each iteration, so a reload reshapes the REPL's behavior starting from
+    the next prompt. Only the `input()` call and the attribute lookup for the
+    dispatcher stay frozen between reloads.
+    """
+    state = _build_repl_state(
+        repo, session_path, backend, model,
+        auto_approve=auto_approve, palette=palette, color_force=color_force,
+    )
+    history_path = enable_line_editing()
+    _print_repl_banner(state, backend, model)
+    if history_path:
+        print(palette.info(f"line editing: {backend_name()} | history: {history_path}"))
+    print(palette.info(
+        "Commands: !<shell cmd>, !!<prompt> (one-shot premium), /reload, /model <backend> [model], /fork [event_id], /reveal, /session, /quit"
+    ))
+    print(palette.info(
+        "During a model turn, Ctrl-B toggles the scratchpad spinner ↔ reveal. "
+        "Other keystrokes typed during a turn are discarded."
+    ))
+    print(palette.info(
+        "Multi-line prompts: type `///` wherever you want a hard line break."
+    ))
+
+    _self = sys.modules[__name__]
+    while True:
+        try:
+            line = input("\n" + state.palette.prompt("humani> ")).strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nExiting.")
+            break
+        if _self.dispatch_repl_command(state, line) == _BREAK:
+            break
+
+
+# ---- One-shot paths -------------------------------------------------------
+
+
+def run_claude_cli_oneshot(
+    repo: Path, prompt: str, session_path: Path, constraints: Path
+) -> None:
+    store = TranscriptStore(session_path)
+    oracle = ClaudeCLIOracle()
+    res = oracle.run(prompt, repo, constraints_file=constraints)
+    store.append(
+        "external_run",
+        {
+            "backend": "claude-cli",
+            "exit_code": res.exit_code,
+            "elapsed_seconds": res.elapsed_seconds,
+            "timed_out": res.timed_out,
+            "stdout": res.stdout,
+            "stderr": res.stderr,
+        },
+        provider="anthropic",
+        model="claude-cli",
+    )
+    print(res.stdout)
+    if res.stderr:
+        print(f"[stderr]\n{res.stderr}")
+
+
+def run_oneshot(
+    repo: Path,
+    prompt: str,
+    session_path: Path,
+    backend: str,
+    model: str,
+    *,
+    color_force: bool | None,
+) -> None:
+    store = TranscriptStore(session_path)
+    progress = build_progress(color_force)
+    loop = HarnessLoop(
+        repo_root=repo,
+        adapter=reloader.make_adapter(backend, model),
+        transcript=store,
+        rules_loader=RulesLoader(repo),
+        runner=CommandRunner(repo),
+        on_event=progress,
+    )
+    print(loop.step(prompt))
+
+
+# ---- Argparse + dispatch --------------------------------------------------
+
+
+def build_argparser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="humani_harness — model-agnostic coding harness")
+    parser.add_argument("--repo", type=Path, default=Path("."), help="Workspace root")
+    session_group = parser.add_mutually_exclusive_group()
+    session_group.add_argument("--session", type=Path, default=None, help="Session JSONL path (resumes if it exists)")
+    session_group.add_argument(
+        "--resume", action="store_true", help=f"Resume the most recently modified session in {SESSIONS_DIR}/"
+    )
+    parser.add_argument(
+        "--backend",
+        choices=("gemini", "anthropic", "mock", "claude-cli"),
+        default="anthropic",
+    )
+    parser.add_argument("--model", default=None, help="Model ID (defaults per backend)")
+    parser.add_argument("--constraints", type=Path, default=Path("evals/constraints_v1.md"))
+    parser.add_argument(
+        "--interactive", "-i", action="store_true", help="Start interactive REPL mode"
+    )
+    parser.add_argument(
+        "--yes", action="store_true", help="Auto-approve run_command calls in interactive mode"
+    )
+    color_group = parser.add_mutually_exclusive_group()
+    color_group.add_argument("--color", action="store_true", help="Force color output (overrides TTY check and NO_COLOR)")
+    color_group.add_argument("--no-color", action="store_true", help="Disable color output")
+    parser.add_argument("prompt", nargs="?", default=None, help="Task prompt (omit for REPL)")
+    return parser
+
+
+def run(args: argparse.Namespace) -> None:
+    """Dispatch a parsed argparse Namespace to REPL or one-shot path."""
+    color_force: bool | None = True if args.color else (False if args.no_color else None)
+    palette = build_palette(color_force)
+
+    repo = args.repo.resolve()
+    model = args.model or DEFAULT_MODELS[args.backend]
+    session_path = args.session
+    if args.resume:
+        session_path = latest_session_path()
+        if session_path is None:
+            print(f"No sessions found in {SESSIONS_DIR}/ to resume.", file=sys.stderr)
+            sys.exit(2)
+    session_path = session_path or default_session_path(args.backend)
+
+    if args.interactive or args.prompt is None:
+        if args.backend == "claude-cli":
+            print(
+                "claude-cli is a single-shot oracle; pass a prompt or use --backend anthropic.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        run_repl(
+            repo,
+            session_path,
+            args.backend,
+            model,
+            auto_approve=args.yes,
+            palette=palette,
+            color_force=color_force,
+        )
+        return
+
+    if args.backend == "claude-cli":
+        run_claude_cli_oneshot(repo, args.prompt, session_path, args.constraints)
+        return
+
+    run_oneshot(
+        repo,
+        args.prompt,
+        session_path,
+        args.backend,
+        model,
+        color_force=color_force,
+    )

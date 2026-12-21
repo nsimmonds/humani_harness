@@ -2,7 +2,23 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, Callable, Literal, Protocol
+
+
+# Vendor-neutral progress event. Adapters emit these via `on_event` while
+# streaming so the UI can surface live feedback. They are NEVER persisted to
+# the transcript and NEVER fed back to the model on subsequent turns.
+#
+# Known `kind` values:
+#   turn_start       {"model": str}
+#   text             {"delta": str}            assistant preamble/narration
+#   thinking         {"delta": str}            ephemeral reasoning (display only)
+#   tool_start       {"id": str, "name": str}
+#   tool_args_delta  {"id": str, "json": str}  partial JSON string for args
+#   tool_end         {"id": str}
+#   turn_end         {"stop_reason": str, "input_tokens": int, "output_tokens": int}
+ProgressEvent = dict[str, Any]
+OnEvent = Callable[[ProgressEvent], None]
 
 
 @dataclass
@@ -53,5 +69,6 @@ class ModelAdapter(Protocol):
         system_prompt: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
+        on_event: OnEvent | None = None,
     ) -> TurnResult:
         ...

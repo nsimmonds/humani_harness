@@ -48,3 +48,29 @@ python3 cli.py --backend claude-cli --repo . --constraints evals/constraints_v1.
 # Anthropic API run with a specific model
 python3 cli.py --model claude-sonnet-4-5 --repo . "your task"
 ```
+
+## Live progress feedback
+
+While the model is working, the harness streams a terse summary to **stderr**:
+narration text as it's generated, one `⏺ tool(args)` line per tool call the
+instant the model commits to it, a per-turn end marker with token counts, and
+(for Gemini) dimmed thinking traces. Partial JSON tool arguments are buffered
+until they parse, so half-arguments never leak to the screen.
+
+Nothing in this stream ever lands in the transcript or gets fed back to the
+model on the next turn — it is display-only. The JSONL transcript remains the
+single source of truth.
+
+Opt out or override via env vars:
+
+- `HUMANI_PROGRESS=none` — silence the progress stream entirely. (Also happens
+  automatically when stderr is piped to a non-TTY.) `text` forces it on even
+  in non-TTY contexts.
+- `HUMANI_STREAM=0` — disable streaming in the Anthropic and Gemini adapters
+  and fall back to the non-streaming request path. Useful for debugging or
+  when an SDK version misbehaves.
+- `HUMANI_GEMINI_THINKING=0` — disable Gemini's `include_thoughts` so no
+  thinking parts are requested or displayed. Anthropic extended thinking is
+  not enabled by this harness (doing so would require echoing the
+  `thought_signature` back on the next turn, violating the no-opaque-reasoning
+  principle); Claude's natural preamble text streams as the progress signal.

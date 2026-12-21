@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import random
 import time
@@ -8,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ..edit_ops import apply_substring_edit
-from .base import EditOutcome, ToolCall, TurnResult
+from .base import EditOutcome, OnEvent, ToolCall, TurnResult
 
 
 def _is_503(exc: Exception) -> bool:
@@ -185,21 +186,147 @@ class GeminiAdapter:
         assert last_exc is not None
         raise last_exc
 
+    def _stream_with_backoff(
+        self, contents: list[dict[str, Any]], config: dict[str, Any]
+    ) -> tuple[str, Any]:
+        """Return (model_id, iterable_of_chunks). Retries only on the initial call."""
+        models = (self.primary_model, *self.fallback_models)
+        last_exc: Exception | None = None
+        for model_id in models:
+            for attempt in range(self.retries_per_model + 1):
+                try:
+                    stream = self.client.models.generate_content_stream(
+                        model=model_id,
+                        contents=contents,
+                        config=config,
+                    )
+                    return model_id, stream
+                except Exception as exc:
+                    last_exc = exc
+                    if not _is_503(exc) or attempt == self.retries_per_model:
+                        break
+                    delay = min(self.max_delay, self.base_delay * (2**attempt)) + random.uniform(0, 0.5)
+                    time.sleep(delay)
+        assert last_exc is not None
+        raise last_exc
+
     def complete(
         self,
         system_prompt: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
+        on_event: OnEvent | None = None,
     ) -> TurnResult:
-        config = {
+        config: dict[str, Any] = {
             "system_instruction": system_prompt,
             "max_output_tokens": self.max_output_tokens,
             "tools": self._to_gemini_tools(tools),
             "automatic_function_calling": {"disable": True},
         }
-        used_model, resp = self._generate_with_backoff(self._to_gemini_contents(messages), config)
-        self.name = used_model
+        # Opt-in thinking: safe for Gemini because its tool-use continuity needs
+        # only the per-call thought_signature (already round-tripped), not the
+        # thought *content*. We display thoughts live as ephemeral UI and never
+        # persist them. Set HUMANI_GEMINI_THINKING=0 to disable.
+        if os.environ.get("HUMANI_GEMINI_THINKING", "1") != "0":
+            config["thinking_config"] = {"include_thoughts": True}
+        contents = self._to_gemini_contents(messages)
+        use_stream = os.environ.get("HUMANI_STREAM", "1") != "0" and hasattr(
+            self.client.models, "generate_content_stream"
+        )
+        if not use_stream:
+            used_model, resp = self._generate_with_backoff(contents, config)
+            self.name = used_model
+            return self._result_from_response(resp)
 
+        return self._complete_streaming(contents, config, on_event)
+
+    def _complete_streaming(
+        self,
+        contents: list[dict[str, Any]],
+        config: dict[str, Any],
+        on_event: OnEvent | None,
+    ) -> TurnResult:
+        emit = on_event or (lambda _e: None)
+
+        used_model, stream = self._stream_with_backoff(contents, config)
+        self.name = used_model
+        emit({"kind": "turn_start", "model": used_model})
+
+        text_parts: list[str] = []
+        tool_calls: list[ToolCall] = []
+        last_usage: Any = None
+        stop_reason: str = ""
+
+        for chunk in stream:
+            # Usage and finish_reason arrive on later chunks; hold onto whichever
+            # is most recent as the authoritative final value.
+            usage = getattr(chunk, "usage_metadata", None)
+            if usage is not None:
+                last_usage = usage
+            candidates = getattr(chunk, "candidates", None) or []
+            if not candidates:
+                continue
+            cand0 = candidates[0]
+            finish = getattr(cand0, "finish_reason", None)
+            if finish:
+                stop_reason = str(finish)
+            content = getattr(cand0, "content", None)
+            if content is None:
+                continue
+            for part in getattr(content, "parts", None) or []:
+                sig = self._extract_thought_signature(part)
+                is_thought = bool(getattr(part, "thought", False))
+                text = getattr(part, "text", None)
+                fc = getattr(part, "function_call", None)
+
+                if is_thought:
+                    # Surface for the user as ephemeral display only; never persist.
+                    if text:
+                        emit({"kind": "thinking", "delta": text})
+                    continue
+
+                if text:
+                    text_parts.append(text)
+                    emit({"kind": "text", "delta": text})
+
+                if fc is not None:
+                    call_id = getattr(fc, "id", None) or f"fc_{uuid.uuid4().hex[:8]}"
+                    if sig:
+                        self._thought_signatures[call_id] = sig
+                    args = dict(getattr(fc, "args", None) or {})
+                    tool_calls.append(ToolCall(id=call_id, name=fc.name, arguments=args))
+                    # Gemini streaming emits the whole function_call in one part,
+                    # so we fire start/args/end back-to-back. The formatter buffers
+                    # by id and will still render a single line.
+                    emit({"kind": "tool_start", "id": call_id, "name": fc.name})
+                    emit(
+                        {
+                            "kind": "tool_args_delta",
+                            "id": call_id,
+                            "json": json.dumps(args),
+                        }
+                    )
+                    emit({"kind": "tool_end", "id": call_id})
+
+        result = TurnResult(
+            text="".join(text_parts),
+            reasoning=None,
+            tool_calls=tool_calls,
+            input_tokens=getattr(last_usage, "prompt_token_count", 0) or 0,
+            output_tokens=getattr(last_usage, "candidates_token_count", 0) or 0,
+            cache_read_tokens=getattr(last_usage, "cached_content_token_count", 0) or 0,
+        )
+        emit(
+            {
+                "kind": "turn_end",
+                "stop_reason": stop_reason,
+                "input_tokens": result.input_tokens,
+                "output_tokens": result.output_tokens,
+            }
+        )
+        return result
+
+    def _result_from_response(self, resp: Any) -> TurnResult:
         text_parts: list[str] = []
         tool_calls: list[ToolCall] = []
 

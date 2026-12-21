@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable
 
-from .adapters.base import ModelAdapter
+from .adapters.base import ModelAdapter, OnEvent
 from .rules_loader import RulesLoader
 from .sandbox import CommandResult, CommandRunner
 from .ui import strip_ansi
@@ -21,6 +21,7 @@ class HarnessLoop:
         *,
         approve_command: Callable[[str], bool] | None = None,
         max_read_chars: int = 32_000,
+        on_event: OnEvent | None = None,
     ) -> None:
         self.repo_root = repo_root.resolve()
         self.adapter = adapter
@@ -29,6 +30,7 @@ class HarnessLoop:
         self.runner = runner
         self.approve_command = approve_command
         self.max_read_chars = max_read_chars
+        self.on_event = on_event
         self.touched_paths: list[Path] = []
         self.last_input_tokens: int = 0
 
@@ -142,7 +144,7 @@ class HarnessLoop:
 
         return f"Unknown tool: {name}", True
 
-    def step(self, user_text: str, max_turns: int = 12) -> str:
+    def step(self, user_text: str, max_turns: int = 16) -> str:
         self.transcript.append(
             "turn",
             {"message": {"role": "user", "content": user_text}},
@@ -161,7 +163,9 @@ class HarnessLoop:
                 messages = compacted
 
             tools = self._base_tools() + [self.adapter.edit_tool_spec()]
-            result = self.adapter.complete(self._system_prompt(), messages, tools)
+            result = self.adapter.complete(
+                self._system_prompt(), messages, tools, on_event=self.on_event
+            )
             self.last_input_tokens = result.input_tokens
 
             self.transcript.append(
