@@ -294,29 +294,95 @@ class PremiumPrefix(unittest.TestCase):
             self.assertIs(observed["adapter"], original)
 
 
-class CtrlBToggleContextManager(unittest.TestCase):
-    """The ctrl-b capture must be a no-op when stdin isn't a real TTY or
-    when the progress formatter can't accept the toggle. This is the invariant
-    that keeps headless/piped/test runs unaffected."""
+class CtrlBPollerInvariants(unittest.TestCase):
+    """The Ctrl-B capture must be a no-op when stdin isn't a real TTY or when
+    the progress formatter can't accept the toggle. This keeps headless /
+    piped / test runs unaffected, and lets `.paused()` be called freely."""
 
     def test_no_op_on_non_tty(self) -> None:
-        # In the test harness, sys.stdin is typically not a TTY.
         class FakeProgress:
             def toggle_reveal_scratch(self): pass
-        with app_mod._ctrlb_toggle(FakeProgress()):
-            pass  # must not raise
+        with app_mod.CtrlBPoller(FakeProgress()) as poller:
+            self.assertIsNone(poller._thread)  # never started
 
     def test_no_op_when_progress_lacks_toggle(self) -> None:
-        with app_mod._ctrlb_toggle(object()):
-            pass  # must not raise
+        with app_mod.CtrlBPoller(object()) as poller:
+            self.assertIsNone(poller._thread)
 
-    def test_no_op_still_yields_once(self) -> None:
-        """The context manager must always yield exactly once regardless of
-        which no-op branch it takes, so the `with` body always runs."""
+    def test_inert_poller_paused_is_a_noop(self) -> None:
+        """`.paused()` on a poller whose thread never started must still yield
+        exactly once, so the approver path keeps working off-TTY."""
         ran = []
-        with app_mod._ctrlb_toggle(object()):
-            ran.append(True)
+        with app_mod.CtrlBPoller(object()) as poller:
+            with poller.paused():
+                ran.append(True)
         self.assertEqual(ran, [True])
+
+
+class ApproverPausesPollerAroundInput(unittest.TestCase):
+    """Regression: on a TTY, letting the Ctrl-B poller keep running during the
+    approval prompt made `input()` and the poller race for stdin bytes. The
+    approver must pause an attached poller for the duration of its `input()`."""
+
+    def _make_state_with_fake_poller(self, tmp: Path, record: list[str]):
+        # Build an ordinary state (auto_approve=True so no approver yet),
+        # then install a FakePoller whose `paused()` records enter/exit.
+        state = _state(tmp)
+
+        class FakePoller:
+            def paused(self):
+                import contextlib as _c
+                @_c.contextmanager
+                def _cm():
+                    record.append("enter")
+                    try:
+                        yield
+                    finally:
+                        record.append("exit")
+                return _cm()
+
+        state.poller = FakePoller()
+        return state
+
+    def test_approver_pauses_an_attached_poller_around_input(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            record: list[str] = []
+            state = self._make_state_with_fake_poller(Path(tmp), record)
+            approver = app_mod.make_approver(state)
+            with mock.patch("builtins.input", lambda _prompt: "y"):
+                self.assertTrue(approver("ls -la"))
+            self.assertEqual(record, ["enter", "exit"])
+
+    def test_approver_passes_through_when_no_poller_attached(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = _state(Path(tmp))
+            state.poller = None
+            approver = app_mod.make_approver(state)
+            with mock.patch("builtins.input", lambda _prompt: "y"):
+                self.assertTrue(approver("ls"))
+            with mock.patch("builtins.input", lambda _prompt: "n"):
+                self.assertFalse(approver("ls"))
+            with mock.patch("builtins.input", side_effect=EOFError):
+                self.assertFalse(approver("ls"))
+
+    def test_handle_prompt_publishes_poller_on_state_during_step(self) -> None:
+        """Approver called mid-step must see `state.poller is not None`."""
+        with tempfile.TemporaryDirectory() as tmp:
+            state = _state(Path(tmp))
+            seen: list[object] = []
+
+            # Have the mock loop's step() peek at state.poller.
+            orig_step = state.loop.step
+            def spy_step(prompt: str, **kwargs):
+                seen.append(state.poller)
+                return orig_step(prompt, **kwargs)
+            state.loop.step = spy_step  # type: ignore[assignment]
+
+            app_mod.handle_prompt(state, "hi")
+            self.assertEqual(len(seen), 1)
+            self.assertIsInstance(seen[0], app_mod.CtrlBPoller)
+            # Cleared after step returns.
+            self.assertIsNone(state.poller)
 
 
 if __name__ == "__main__":

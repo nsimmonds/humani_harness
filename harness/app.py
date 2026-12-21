@@ -85,14 +85,24 @@ def build_progress(color_force: bool | None):
     return make_progress(stream=sys.stderr, color=color_force)
 
 
-def make_approver(palette: Palette):
-    """Build an approval callback that colors the prompt per the palette."""
+def make_approver(state: "ReplState"):
+    """Build an approval callback that colors the prompt per the palette.
+
+    If a Ctrl-B poller is attached to `state`, pause it for the duration of
+    `input()`. Without that, the poller thread and `input()` race for stdin
+    bytes and the user's `y` gets eaten -- the loop then sees an empty answer
+    and treats it as a "no".
+    """
 
     def _approve(command: str) -> bool:
+        palette = state.palette
         header = palette.approval(f"[run_command] {command}")
         prompt = palette.approval("Approve? [y/N]: ")
+        poller = state.poller
+        pause_ctx = poller.paused() if poller is not None else contextlib.nullcontext()
         try:
-            ans = input(f"{header}\n{prompt}").strip().lower()
+            with pause_ctx:
+                ans = input(f"{header}\n{prompt}").strip().lower()
         except (EOFError, KeyboardInterrupt):
             return False
         return ans in ("y", "yes")
@@ -120,6 +130,9 @@ class ReplState:
     progress: Callable[[dict], None]
     approve_fn: Callable[[str], bool] | None
     loop: HarnessLoop
+    # The Ctrl-B poller is live only during a model turn. Approver reads it
+    # through this attribute and pauses it around `input()`.
+    poller: "CtrlBPoller | None" = None
 
 
 # Dispatcher return values. Strings (not enums) so a reloaded dispatcher stays
@@ -257,8 +270,15 @@ def handle_prompt(state: ReplState, line: str, *, premium: bool = False) -> None
     # an editor or configuring Shift+Enter handling in your terminal.
     prompt = line.replace(_LINEBREAK_TOKEN, "\n")
     try:
-        with _ctrlb_toggle(state.progress), _premium_swap(state, enabled=premium):
-            reply = state.loop.step(prompt)
+        poller = CtrlBPoller(state.progress)
+        with poller, _premium_swap(state, enabled=premium):
+            state.poller = poller
+            try:
+                reply = state.loop.step(prompt)
+            finally:
+                # Clear the handle before __exit__ tears the poller down, so
+                # any late approver call sees a None (and skips pausing).
+                state.poller = None
         print("\n" + palette.reply(reply))
     except Exception as exc:
         print("\n" + palette.error(f"Error: {exc}"))
@@ -319,33 +339,88 @@ def _premium_swap(state: ReplState, *, enabled: bool):
 # (letting them queue up in the OS buffer) is what caused the earlier bug.
 
 
-@contextlib.contextmanager
-def _ctrlb_toggle(progress):
-    """Capture Ctrl-B (`\\x02`) during a model turn and flip
-    `progress.reveal_scratch`. No-ops if stdin is not a TTY, if the progress
-    formatter doesn't expose a reveal toggle, or if termios is unavailable."""
-    if not (sys.stdin.isatty() and hasattr(progress, "toggle_reveal_scratch")):
-        yield
-        return
-    try:
-        import select
+class CtrlBPoller:
+    """Background thread watching stdin for Ctrl-B during a model turn.
+
+    Use as a context manager around `loop.step()`. If it is active, any
+    blocking read elsewhere on stdin (notably the `[run_command]` approval
+    prompt) must happen inside `with poller.paused():` -- otherwise the
+    poller's `os.read(stdin_fd, 1)` and `input()` race for bytes and the
+    user's answer is split between them. The earlier function form coupled
+    start and stop to a single `with` block, which left no seam for that.
+
+    No-op when stdin is not a TTY, when the progress formatter has no
+    `toggle_reveal_scratch`, or when termios/tty/select aren't available.
+    """
+
+    def __init__(self, progress) -> None:
+        self._progress = progress
+        self._thread: threading.Thread | None = None
+        self._stdin_fd: int | None = None
+        self._pipe_r: int | None = None
+        self._pipe_w: int | None = None
+        self._old_attrs = None
+
+    # ---- lifecycle ---------------------------------------------------------
+
+    def __enter__(self) -> "CtrlBPoller":
+        self._start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self._stop()
+        return False
+
+    def _start(self) -> None:
+        if not (sys.stdin.isatty() and hasattr(self._progress, "toggle_reveal_scratch")):
+            return
+        try:
+            import termios
+            import tty
+        except ImportError:  # pragma: no cover - non-POSIX
+            return
+        stdin_fd = sys.stdin.fileno()
+        try:
+            old_attrs = termios.tcgetattr(stdin_fd)
+        except termios.error:  # pragma: no cover - not a real terminal
+            return
+        pipe_r, pipe_w = os.pipe()
+        tty.setcbreak(stdin_fd)
+        self._stdin_fd = stdin_fd
+        self._old_attrs = old_attrs
+        self._pipe_r, self._pipe_w = pipe_r, pipe_w
+        self._thread = threading.Thread(target=self._poll, daemon=True, name="ctrlb-poller")
+        self._thread.start()
+
+    def _stop(self) -> None:
+        if self._thread is None:
+            return
         import termios
-        import tty
-    except ImportError:  # pragma: no cover - non-POSIX
-        yield
-        return
+        try:
+            if self._pipe_w is not None:
+                os.write(self._pipe_w, b"x")
+        except OSError:
+            pass
+        self._thread.join()  # pipe write guarantees select() returns
+        self._thread = None
+        if self._stdin_fd is not None and self._old_attrs is not None:
+            try:
+                # TCSAFLUSH discards pending input bytes so input() starts clean.
+                termios.tcsetattr(self._stdin_fd, termios.TCSAFLUSH, self._old_attrs)
+            except termios.error:  # pragma: no cover
+                pass
+        for fd in (self._pipe_r, self._pipe_w):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self._stdin_fd = self._pipe_r = self._pipe_w = None
+        self._old_attrs = None
 
-    stdin_fd = sys.stdin.fileno()
-    try:
-        old_attrs = termios.tcgetattr(stdin_fd)
-    except termios.error:  # pragma: no cover - stdin is not a real terminal
-        yield
-        return
-
-    pipe_r, pipe_w = os.pipe()
-    tty.setcbreak(stdin_fd)
-
-    def _poll() -> None:
+    def _poll(self) -> None:
+        import select
+        stdin_fd, pipe_r = self._stdin_fd, self._pipe_r
         while True:
             try:
                 r, _, _ = select.select([stdin_fd, pipe_r], [], [])
@@ -360,35 +435,32 @@ def _ctrlb_toggle(progress):
                     return
                 if ch == b"\x02":  # Ctrl-B
                     try:
-                        progress.toggle_reveal_scratch()
-                        label = "revealed" if progress.reveal_scratch else "collapsed"
-                        if hasattr(progress, "announce"):
-                            progress.announce(f"[scratchpad {label}]")
+                        self._progress.toggle_reveal_scratch()
+                        label = "revealed" if self._progress.reveal_scratch else "collapsed"
+                        if hasattr(self._progress, "announce"):
+                            self._progress.announce(f"[scratchpad {label}]")
                     except Exception:
                         pass  # never let a display hiccup kill the thread
 
-    poller = threading.Thread(target=_poll, daemon=True, name="ctrlb-poller")
-    poller.start()
-    try:
-        yield
-    finally:
-        # Wake the poller unconditionally, then wait for it — no timeout,
-        # because the pipe write guarantees select() returns.
+    # ---- pause/resume ------------------------------------------------------
+
+    @contextlib.contextmanager
+    def paused(self):
+        """Tear the poller down for the duration, then re-arm it.
+
+        Letting the thread keep reading one byte at a time while another part
+        of the program is in `input()` is the race the previous design lost.
+        Fully stopping, restoring canonical termios, and restarting afterward
+        is the only way to give `input()` exclusive stdin.
+        """
+        if self._thread is None:
+            yield
+            return
+        self._stop()
         try:
-            os.write(pipe_w, b"x")
-        except OSError:
-            pass
-        poller.join()
-        # TCSAFLUSH discards pending input bytes so the next input() starts clean.
-        try:
-            termios.tcsetattr(stdin_fd, termios.TCSAFLUSH, old_attrs)
-        except termios.error:  # pragma: no cover
-            pass
-        for fd in (pipe_r, pipe_w):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+            yield
+        finally:
+            self._start()
 
 
 def handle_reveal(state: ReplState) -> None:
@@ -415,8 +487,13 @@ def _build_repl_state(
     color_force: bool | None,
 ) -> ReplState:
     store = TranscriptStore(session_path)
-    approve_fn = None if auto_approve else make_approver(palette)
     progress = build_progress(color_force)
+    # The approver closes over state so it can read state.poller late; build
+    # state first with approve_fn=None, then make the approver, then wire it
+    # into both state and the loop. Across /reload and /model swaps the
+    # ReplState instance is reused, so the approver keeps seeing the
+    # current poller (and the current palette).
+    approve_fn: Callable[[str], bool] | None = None
     loop = HarnessLoop(
         repo_root=repo,
         adapter=reloader.make_adapter(backend, model),
@@ -426,7 +503,7 @@ def _build_repl_state(
         approve_command=approve_fn,
         on_event=progress,
     )
-    return ReplState(
+    state = ReplState(
         repo=repo,
         store=store,
         backend=backend,
@@ -436,6 +513,10 @@ def _build_repl_state(
         approve_fn=approve_fn,
         loop=loop,
     )
+    if not auto_approve:
+        state.approve_fn = make_approver(state)
+        state.loop.approve_command = state.approve_fn
+    return state
 
 
 def _print_repl_banner(state: ReplState, backend: str, model: str) -> None:
