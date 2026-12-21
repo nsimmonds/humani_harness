@@ -67,6 +67,69 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(classify(""), [])
         self.assertEqual(classify("   "), [])
 
+    # ---- subcommand awareness -------------------------------------------
+
+    def test_git_log_has_a_subcommand_level_between_command_and_exact(self) -> None:
+        got = classify("git log --oneline -10 main")
+        self.assertEqual(
+            _patterns(got),
+            [
+                "git",
+                "git log",
+                "git log --oneline -10",
+                "git log --oneline -10 main",
+            ],
+        )
+        self.assertEqual(
+            _kinds(got),
+            ["command", "subcommand", "command+flags", "exact"],
+        )
+
+    def test_multi_level_subcommand_each_token_adds_a_scope(self) -> None:
+        got = classify("gh pr create --title hello")
+        self.assertEqual(
+            _patterns(got),
+            [
+                "gh",
+                "gh pr",
+                "gh pr create",
+                "gh pr create --title",
+                "gh pr create --title hello",
+            ],
+        )
+
+    def test_sudo_wrapper_chains_subcommands(self) -> None:
+        got = classify("sudo apt-get install pkg")
+        # pkg is also a bare name, so it grows a further subcommand level
+        # before the exact one (dedupe collapses the last pair).
+        self.assertEqual(
+            _patterns(got),
+            [
+                "sudo",
+                "sudo apt-get",
+                "sudo apt-get install",
+                "sudo apt-get install pkg",
+            ],
+        )
+
+    def test_path_positional_stops_the_subcommand_chain(self) -> None:
+        # `/tmp` has a slash, so it's data, not a subcommand.
+        got = classify("ls /tmp")
+        self.assertEqual(_patterns(got), ["ls", "ls /tmp"])
+        self.assertEqual(_kinds(got), ["command", "exact"])
+
+    def test_dotted_name_stops_the_chain(self) -> None:
+        got = classify("cat README.md")
+        self.assertEqual(_patterns(got), ["cat", "cat README.md"])
+        self.assertEqual(_kinds(got), ["command", "exact"])
+
+    def test_flag_immediately_after_command_skips_subcommand_level(self) -> None:
+        got = classify("rm -rf /some/path")
+        self.assertEqual(
+            _patterns(got), ["rm", "rm -rf", "rm -rf /some/path"]
+        )
+        self.assertEqual(_kinds(got), ["command", "command+flags", "exact"])
+
 
 class ApprovalStoreTest(unittest.TestCase):
     def test_exact_pattern_matches_exact_command(self) -> None:

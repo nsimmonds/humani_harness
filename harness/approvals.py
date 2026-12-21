@@ -2,9 +2,17 @@
 
 `classify` breaks a command into user-pickable scopes (narrowest last):
 
-    ls -la /tmp   ->  any `ls`
-                      `ls -la` with any further args
-                      ls -la /tmp
+    ls -la /tmp              ->  any `ls`
+                                 `ls -la` with any further args
+                                 ls -la /tmp
+
+    git log --oneline main   ->  any `git`
+                                 any `git log`
+                                 `git log --oneline` with any further args
+                                 git log --oneline main
+
+Subcommand tokens are recognized by shape (letters/digits/hyphens); paths,
+URLs, numbers and dotted names stop the chain so `ls /tmp` stays two levels.
 
 `ApprovalStore` holds the patterns the user has approved for the session;
 `matches` looks for an exact or prefix-plus-space hit so `ls` doesn't also
@@ -28,6 +36,13 @@ from typing import IO, Optional
 # safely slice flags off the front, so only "the whole command" is offered.
 _META = re.compile(r"\|\||&&|[|&;<>`$(){}]")
 
+# A plausible subcommand token: starts with a letter, alphanumeric + hyphens
+# only. This keeps paths (`/tmp`), dotted names (`README.md`), URLs, numbers,
+# and glob-ish tokens out of the subcommand chain, so `ls /tmp` stays two
+# levels while `git log` / `kubectl get pods` / `sudo apt-get install` grow
+# one level per subcommand token.
+_SUBCOMMAND_TOKEN = re.compile(r"^[A-Za-z][A-Za-z0-9-]*$")
+
 
 @dataclass(frozen=True)
 class Scope:
@@ -36,7 +51,7 @@ class Scope:
 
     label: str
     pattern: str
-    kind: str  # "command" | "command+flags" | "exact"
+    kind: str  # "command" | "subcommand" | "command+flags" | "exact"
 
 
 def classify(command: str) -> list[Scope]:
@@ -67,15 +82,33 @@ def classify(command: str) -> list[Scope]:
         kind="command",
     )]
 
-    # Contiguous flags after the command, stopping at the first positional.
-    flags: list[str] = []
-    for tok in tokens[1:]:
-        if tok.startswith("-"):
-            flags.append(tok)
-        else:
+    # Walk subcommand tokens: contiguous non-flag tokens that look like names
+    # (letters/digits/hyphens). Each one widens the stored prefix. We stop
+    # at the first flag, or the first positional that looks like data
+    # (anything with `/`, `.`, `=`, or a leading digit) -- `git log` grows a
+    # subcommand level, `ls /tmp` does not.
+    chain = [cmd]
+    i = 1
+    while i < len(tokens) and not tokens[i].startswith("-"):
+        tok = tokens[i]
+        if not _SUBCOMMAND_TOKEN.match(tok):
             break
+        chain.append(tok)
+        prefix = " ".join(chain)
+        scopes.append(Scope(
+            label=f"any `{prefix}` command",
+            pattern=prefix,
+            kind="subcommand",
+        ))
+        i += 1
+
+    # Then contiguous flags from where the subcommand walk stopped.
+    flags: list[str] = []
+    while i < len(tokens) and tokens[i].startswith("-"):
+        flags.append(tokens[i])
+        i += 1
     if flags:
-        prefix = " ".join([cmd, *flags])
+        prefix = " ".join([*chain, *flags])
         scopes.append(Scope(
             label=f"`{prefix}` with any further args",
             pattern=prefix,
