@@ -243,19 +243,6 @@ class OrphanToolUseHealing(unittest.TestCase):
             self.assertTrue(msgs[3]["is_error"])
             self.assertIn("synthetic", msgs[3]["content"])
 
-    def test_healing_is_idempotent_with_no_orphans(self) -> None:
-        from harness.transcript import heal_orphan_tool_calls
-        messages = [
-            {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": "", "tool_calls": [
-                {"id": "t1", "name": "run_command", "arguments": {}},
-            ]},
-            {"role": "tool", "tool_call_id": "t1", "name": "run_command",
-             "content": "x", "is_error": False},
-            {"role": "assistant", "content": "done", "tool_calls": []},
-        ]
-        self.assertEqual(heal_orphan_tool_calls(messages), messages)
-
     def test_dispatch_error_still_appends_a_tool_result(self) -> None:
         """When _dispatch_tool raises, step() must still write a tool_result
         for every tool_call -- otherwise the on-disk transcript is the

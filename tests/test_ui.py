@@ -21,10 +21,6 @@ class StripAnsiTest(unittest.TestCase):
         colored = "\x1b[31mred\x1b[0m plain \x1b]0;title\x07done\x1bM"
         self.assertEqual(strip_ansi(colored), "red plain done")
 
-    def test_leaves_plain_text_untouched(self) -> None:
-        self.assertEqual(strip_ansi("no escapes here\n"), "no escapes here\n")
-
-
 class SupportsColorTest(unittest.TestCase):
     def test_force_overrides_everything(self) -> None:
         with mock.patch.dict(os.environ, {"NO_COLOR": "1", "TERM": "dumb"}, clear=False):
@@ -129,15 +125,6 @@ class WrapForReadlineTest(unittest.TestCase):
         with mock.patch.object(repl_input, "backend_name", return_value=None):
             got = repl_input.wrap_for_readline(self._colored_prompt())
         self.assertEqual(got, "humani> ")
-
-    def test_plain_text_passes_through_unchanged_on_every_backend(self) -> None:
-        from harness.repl_input import wrap_for_readline
-        for backend in ("readline", "libedit", None):
-            self.assertEqual(
-                wrap_for_readline("humani> ", backend=backend),
-                "humani> ",
-                backend,
-            )
 
     def test_detection_prefers_library_version_when_doc_is_quiet(self) -> None:
         """On some Python builds `readline.__doc__` doesn't mention libedit

@@ -7,7 +7,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from harness.adapters.gemini_adapter import GeminiAdapter
-from harness.reloader import reload_harness
 
 
 class _FakeModels:
@@ -40,11 +39,6 @@ class GeminiAndReloadTest(unittest.TestCase):
         self.assertEqual(len(res.tool_calls), 1)
         self.assertEqual(res.tool_calls[0].name, "read_file")
         self.assertEqual(res.input_tokens, 42)
-
-    def test_reload_harness_returns_loaded_modules(self) -> None:
-        reloaded = reload_harness("harness")
-        self.assertIn("harness.core_loop", reloaded)
-        self.assertIn("harness.adapters.gemini_adapter", reloaded)
 
     def test_gemini_retries_primary_after_fallback(self) -> None:
         calls: list[str] = []

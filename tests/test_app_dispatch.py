@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import io
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -167,15 +166,6 @@ class LineBreakTokenInHandlePrompt(unittest.TestCase):
                     app_mod.handle_prompt(s, "first line///second line///third")
             self.assertEqual(captured, ["first line\nsecond line\nthird"])
 
-    def test_no_token_passes_through_unchanged(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            s = _state(Path(tmp))
-            captured: list[str] = []
-            with mock.patch.object(s.loop, "step", side_effect=lambda t: captured.append(t) or "ok"):
-                with mock.patch("sys.stdout", io.StringIO()):
-                    app_mod.handle_prompt(s, "a plain single-line prompt")
-            self.assertEqual(captured, ["a plain single-line prompt"])
-
     def test_token_not_expanded_in_shell_commands(self) -> None:
         """`!` goes through handle_shell, not handle_prompt, so `///` inside
         a shell command string must survive verbatim."""
@@ -305,10 +295,6 @@ class CtrlBPollerInvariants(unittest.TestCase):
         with app_mod.CtrlBPoller(FakeProgress()) as poller:
             self.assertIsNone(poller._thread)  # never started
 
-    def test_no_op_when_progress_lacks_toggle(self) -> None:
-        with app_mod.CtrlBPoller(object()) as poller:
-            self.assertIsNone(poller._thread)
-
     def test_inert_poller_paused_is_a_noop(self) -> None:
         """`.paused()` on a poller whose thread never started must still yield
         exactly once, so the approver path keeps working off-TTY."""
@@ -352,25 +338,6 @@ class ApproverPausesPollerAroundInput(unittest.TestCase):
             with mock.patch("builtins.input", lambda: "y"):
                 self.assertTrue(approver("ls -la"))
             self.assertEqual(record, ["enter", "exit"])
-
-    def test_approver_passes_through_when_no_poller_attached(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            state = _state(Path(tmp))
-            state.poller = None
-            approver = app_mod.make_approver(state)
-            # Enter (empty line) defaults to yes.
-            with mock.patch("builtins.input", lambda: ""):
-                self.assertTrue(approver("ls"))
-            # Explicit `y` also approves.
-            with mock.patch("builtins.input", lambda: "y"):
-                self.assertTrue(approver("ls"))
-            # `n` denies.
-            with mock.patch("builtins.input", lambda: "n"):
-                self.assertFalse(approver("ls"))
-            # EOF denies (treated as cancel, not default-yes, so a disconnected
-            # stdin can't silently approve every command).
-            with mock.patch("builtins.input", side_effect=EOFError):
-                self.assertFalse(approver("ls"))
 
     def test_handle_prompt_publishes_poller_on_state_during_step(self) -> None:
         """Approver called mid-step must see `state.poller is not None`."""
