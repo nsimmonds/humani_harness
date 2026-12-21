@@ -1,0 +1,1 @@
+{"event_id": "cb20c239ab7a4e12b0a22493fd6bbebd", "session_id": "3bff92c53c67", "kind": "turn", "timestamp": 1797856916.149643, "payload": {"message": {"role": "user", "content": "Test yourself"}}, "provider": null, "model": null}

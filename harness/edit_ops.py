@@ -1,0 +1,80 @@
+from __future__ import annotations
+
+import difflib
+from pathlib import Path
+from typing import Any
+
+from .adapters.base import EditOutcome
+
+
+def resolve_in_repo(rel_path: str, repo_root: Path) -> Path:
+    """Resolve `rel_path` under `repo_root`, refusing anything that escapes it."""
+    root = repo_root.resolve()
+    target = (root / rel_path).resolve()
+    if target != root and root not in target.parents:
+        raise ValueError(f"Path escapes workspace root: {rel_path}")
+    return target
+
+
+def whitespace_replace(content: str, old: str, new: str) -> tuple[str, bool]:
+    """Collapse-whitespace-equivalent single-match replacement. Returns (new_content, applied)."""
+    old_lines = old.splitlines()
+    content_lines = content.splitlines()
+    if not old_lines or len(old_lines) > len(content_lines):
+        return content, False
+    norm_old = [" ".join(line.split()) for line in old_lines]
+    matches = [
+        i
+        for i in range(len(content_lines) - len(old_lines) + 1)
+        if [" ".join(line.split()) for line in content_lines[i : i + len(old_lines)]] == norm_old
+    ]
+    if len(matches) != 1:
+        return content, False
+    idx = matches[0]
+    trailing_nl = content.endswith("\n")
+    updated_lines = content_lines[:idx] + new.splitlines() + content_lines[idx + len(old_lines) :]
+    return "\n".join(updated_lines) + ("\n" if trailing_nl else ""), True
+
+
+def apply_substring_edit(
+    arguments: dict[str, Any],
+    repo_root: Path,
+    *,
+    allow_whitespace_fallback: bool = True,
+) -> EditOutcome:
+    """Shared substring edit used by every adapter. Writes on success, returns an EditOutcome either way."""
+    rel_path = arguments["path"]
+    old_str = arguments["old_string"]
+    new_str = arguments["new_string"]
+
+    try:
+        target = resolve_in_repo(rel_path, repo_root)
+    except ValueError as exc:
+        return EditOutcome(False, Path(rel_path), "", "none", str(exc))
+    if not target.is_file():
+        return EditOutcome(False, target, "", "none", f"File not found: {rel_path}")
+
+    before = target.read_text(encoding="utf-8")
+    if old_str and old_str in before:
+        if before.count(old_str) > 1:
+            return EditOutcome(False, target, "", "none", "old_string matched multiple locations")
+        after = before.replace(old_str, new_str, 1)
+        mode = "exact"
+    elif allow_whitespace_fallback:
+        after, ok = whitespace_replace(before, old_str, new_str)
+        if not ok:
+            return EditOutcome(False, target, "", "none", "No unique exact or whitespace match")
+        mode = "whitespace"
+    else:
+        return EditOutcome(False, target, "", "none", "old_string must be non-empty and unique")
+
+    diff = "".join(
+        difflib.unified_diff(
+            before.splitlines(keepends=True),
+            after.splitlines(keepends=True),
+            fromfile=f"a/{rel_path}",
+            tofile=f"b/{rel_path}",
+        )
+    )
+    target.write_text(after, encoding="utf-8")
+    return EditOutcome(True, target, diff, mode)

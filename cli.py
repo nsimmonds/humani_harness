@@ -1,0 +1,198 @@
+from __future__ import annotations
+
+import argparse
+import sys
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+from harness.adapters.anthropic_adapter import AnthropicAdapter
+from harness.adapters.claude_cli_oracle import ClaudeCLIOracle
+from harness.adapters.gemini_adapter import GeminiAdapter
+from harness.adapters.mock_adapter import MockAdapter
+from harness.core_loop import HarnessLoop
+from harness.reloader import rebuild_loop, reload_harness
+from harness.repl_input import backend_name, enable_line_editing
+from harness.rules_loader import RulesLoader
+from harness.sandbox import CommandRunner
+from harness.transcript import TranscriptStore, fork_transcript
+
+DEFAULT_MODELS = {
+    "gemini": "gemini-helium",
+    "anthropic": "claude-sonnet-4-5",
+    "mock": "mock-1",
+    "claude-cli": "claude-cli",
+}
+
+
+def _default_session_path(backend: str) -> Path:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    short = uuid.uuid4().hex[:6]
+    return Path(".harness_sessions") / f"{stamp}-{backend}-{short}.jsonl"
+
+
+def _make_adapter(backend: str, model: str):
+    if backend == "gemini":
+        return GeminiAdapter(model=model)
+    if backend == "anthropic":
+        return AnthropicAdapter(model=model)
+    return MockAdapter([], name=model)
+
+
+def _interactive_approve(command: str) -> bool:
+    try:
+        ans = input(f"[run_command] {command}\nApprove? [y/N]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return ans in ("y", "yes")
+
+
+def _run_repl(
+    repo: Path,
+    session_path: Path,
+    backend: str,
+    model: str,
+    auto_approve: bool,
+) -> None:
+    store = TranscriptStore(session_path)
+    approve_fn = None if auto_approve else _interactive_approve
+    loop = HarnessLoop(
+        repo_root=repo,
+        adapter=_make_adapter(backend, model),
+        transcript=store,
+        rules_loader=RulesLoader(repo),
+        runner=CommandRunner(repo),
+        approve_command=approve_fn,
+    )
+    history_path = enable_line_editing()
+    print(f"humani_harness interactive mode | backend={backend} model={model}")
+    print(f"session={session_path} (id={store.session_id})")
+    if history_path:
+        print(f"line editing: {backend_name()} | history: {history_path}")
+    print("Commands: /reload, /model <backend> [model], /fork [event_id], /session, /quit")
+
+    while True:
+        try:
+            line = input("\nhumani> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nExiting.")
+            break
+
+        if not line:
+            continue
+        if line in ("/quit", "/exit"):
+            break
+        if line == "/session":
+            print(f"session_id={store.session_id} path={store.path} events={len(store.events())}")
+            continue
+        if line == "/reload":
+            try:
+                reloaded = reload_harness("harness")
+                loop = rebuild_loop(
+                    repo,
+                    store.path,
+                    store.session_id,
+                    backend,
+                    model,
+                    approve_command=approve_fn,
+                )
+                print(f"Reloaded {len(reloaded)} modules: {', '.join(reloaded)}")
+            except Exception as exc:
+                print(f"Reload failed: {exc}")
+            continue
+        if line.startswith("/model"):
+            parts = line.split()
+            if len(parts) < 2 or parts[1] not in ("gemini", "anthropic", "mock"):
+                print("Usage: /model <gemini|anthropic|mock> [model_name]")
+                continue
+            backend = parts[1]
+            model = parts[2] if len(parts) >= 3 else DEFAULT_MODELS[backend]
+            try:
+                loop.switch_adapter(_make_adapter(backend, model))
+                print(f"Switched adapter to {backend}:{model}")
+            except Exception as exc:
+                print(f"Switch failed: {exc}")
+            continue
+        if line.startswith("/fork"):
+            parts = line.split(maxsplit=1)
+            event_id = parts[1] if len(parts) == 2 else None
+            try:
+                dest = fork_transcript(store.path, up_to_event_id=event_id)
+                print(f"Forked transcript -> {dest}")
+            except Exception as exc:
+                print(f"Fork failed: {exc}")
+            continue
+
+        try:
+            reply = loop.step(line)
+            print(f"\n{reply}")
+        except Exception as exc:
+            print(f"\nError: {exc}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="humani_harness — model-agnostic coding harness")
+    parser.add_argument("--repo", type=Path, default=Path("."), help="Workspace root")
+    parser.add_argument("--session", type=Path, default=None, help="Session JSONL path")
+    parser.add_argument(
+        "--backend",
+        choices=("gemini", "anthropic", "mock", "claude-cli"),
+        default="gemini",
+    )
+    parser.add_argument("--model", default=None, help="Model ID (defaults per backend)")
+    parser.add_argument("--constraints", type=Path, default=Path("evals/constraints_v1.md"))
+    parser.add_argument(
+        "--interactive", "-i", action="store_true", help="Start interactive REPL mode"
+    )
+    parser.add_argument(
+        "--yes", action="store_true", help="Auto-approve run_command calls in interactive mode"
+    )
+    parser.add_argument("prompt", nargs="?", default=None, help="Task prompt (omit for REPL)")
+    args = parser.parse_args()
+
+    repo = args.repo.resolve()
+    model = args.model or DEFAULT_MODELS[args.backend]
+    session_path = args.session or _default_session_path(args.backend)
+
+    if args.interactive or args.prompt is None:
+        if args.backend == "claude-cli":
+            print("claude-cli is a single-shot oracle; pass a prompt or use --backend gemini.", file=sys.stderr)
+            sys.exit(2)
+        _run_repl(repo, session_path, args.backend, model, auto_approve=args.yes)
+        return
+
+    store = TranscriptStore(session_path)
+
+    if args.backend == "claude-cli":
+        oracle = ClaudeCLIOracle()
+        res = oracle.run(args.prompt, repo, constraints_file=args.constraints)
+        store.append(
+            "external_run",
+            {
+                "backend": "claude-cli",
+                "exit_code": res.exit_code,
+                "elapsed_seconds": res.elapsed_seconds,
+                "timed_out": res.timed_out,
+                "stdout": res.stdout,
+                "stderr": res.stderr,
+            },
+            provider="anthropic",
+            model="claude-cli",
+        )
+        print(res.stdout)
+        if res.stderr:
+            print(f"[stderr]\n{res.stderr}")
+        return
+
+    loop = HarnessLoop(
+        repo_root=repo,
+        adapter=_make_adapter(args.backend, model),
+        transcript=store,
+        rules_loader=RulesLoader(repo),
+        runner=CommandRunner(repo),
+    )
+    print(loop.step(args.prompt))
+
+
+if __name__ == "__main__":
+    main()
