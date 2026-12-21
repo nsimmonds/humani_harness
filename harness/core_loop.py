@@ -6,6 +6,7 @@ from typing import Any, Callable
 from .adapters.base import ModelAdapter
 from .rules_loader import RulesLoader
 from .sandbox import CommandResult, CommandRunner
+from .ui import strip_ansi
 from .transcript import TranscriptStore
 
 
@@ -132,7 +133,11 @@ class HarnessLoop:
             if self.approve_command and not self.approve_command(cmd):
                 return f"Command rejected by user: {cmd}", True
             res = self.runner.run(cmd)
-            content = f"exit_code={res.exit_code}\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+            content = (
+                f"exit_code={res.exit_code}\n"
+                f"stdout:\n{strip_ansi(res.stdout)}\n"
+                f"stderr:\n{strip_ansi(res.stderr)}"
+            )
             return content, res.exit_code != 0
 
         return f"Unknown tool: {name}", True

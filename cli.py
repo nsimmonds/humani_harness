@@ -13,6 +13,7 @@ from harness.repl_input import backend_name, enable_line_editing
 from harness.rules_loader import RulesLoader
 from harness.sandbox import CommandRunner
 from harness.transcript import TranscriptStore, fork_transcript
+from harness.ui import Palette, supports_color
 
 DEFAULT_MODELS = {
     "gemini": "gemini-helium",
@@ -36,12 +37,19 @@ def _default_session_path(backend: str) -> Path:
     return SESSIONS_DIR / f"{stamp}-{backend}-{short}.jsonl"
 
 
-def _interactive_approve(command: str) -> bool:
-    try:
-        ans = input(f"[run_command] {command}\nApprove? [y/N]: ").strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        return False
-    return ans in ("y", "yes")
+def _make_approver(palette: Palette):
+    """Build an approval callback that colors the prompt per the palette."""
+
+    def _approve(command: str) -> bool:
+        header = palette.approval(f"[run_command] {command}")
+        prompt = palette.approval("Approve? [y/N]: ")
+        try:
+            ans = input(f"{header}\n{prompt}").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return False
+        return ans in ("y", "yes")
+
+    return _approve
 
 
 def _run_repl(
@@ -50,9 +58,10 @@ def _run_repl(
     backend: str,
     model: str,
     auto_approve: bool,
+    palette: Palette,
 ) -> None:
     store = TranscriptStore(session_path)
-    approve_fn = None if auto_approve else _interactive_approve
+    approve_fn = None if auto_approve else _make_approver(palette)
     loop = HarnessLoop(
         repo_root=repo,
         adapter=reloader.make_adapter(backend, model),
@@ -62,18 +71,20 @@ def _run_repl(
         approve_command=approve_fn,
     )
     history_path = enable_line_editing()
-    print(f"humani_harness interactive mode | backend={backend} model={model}")
-    print(f"session={session_path} (id={store.session_id})")
+    print(palette.banner(f"humani_harness interactive mode | backend={backend} model={model}"))
+    print(palette.info(f"session={session_path} (id={store.session_id})"))
     prior = len(store.events())
     if prior:
-        print(f"resumed: {prior} prior events in transcript")
+        print(palette.info(f"resumed: {prior} prior events in transcript"))
     if history_path:
-        print(f"line editing: {backend_name()} | history: {history_path}")
-    print("Commands: !<shell cmd>, /reload, /model <backend> [model], /fork [event_id], /session, /quit")
+        print(palette.info(f"line editing: {backend_name()} | history: {history_path}"))
+    print(palette.info(
+        "Commands: !<shell cmd>, /reload, /model <backend> [model], /fork [event_id], /session, /quit"
+    ))
 
     while True:
         try:
-            line = input("\nhumani> ").strip()
+            line = input("\n" + palette.prompt("humani> ")).strip()
         except (EOFError, KeyboardInterrupt):
             print("\nExiting.")
             break
@@ -85,22 +96,31 @@ def _run_repl(
         if line.startswith("!"):
             cmd = line[1:].strip()
             if not cmd:
-                print("Usage: !<shell command>  (runs in the workspace root; output is shared with the model)")
+                print(palette.info(
+                    "Usage: !<shell command>  (runs in the workspace root; output is shared with the model)"
+                ))
                 continue
             try:
                 res = loop.run_user_shell(cmd)
             except Exception as exc:
-                print(f"Shell failed: {exc}")
+                print(palette.error(f"Shell failed: {exc}"))
                 continue
+            # `!` output is passed through unchanged so colors from the CLI
+            # reach the user's terminal; only the model-facing render strips ANSI.
             if res.stdout:
-                print(res.stdout, end="" if res.stdout.endswith("\n") else "\n")
+                sys.stdout.write(res.stdout + ("" if res.stdout.endswith("\n") else "\n"))
+                sys.stdout.flush()
             if res.stderr:
-                print(res.stderr, end="" if res.stderr.endswith("\n") else "\n", file=sys.stderr)
+                sys.stderr.write(res.stderr + ("" if res.stderr.endswith("\n") else "\n"))
+                sys.stderr.flush()
             status = "timed out" if res.timed_out else f"exit {res.exit_code}"
-            print(f"[{status}{', output truncated' if res.truncated else ''}]")
+            tag = f"[{status}{', output truncated' if res.truncated else ''}]"
+            print(palette.shell_status(tag))
             continue
         if line == "/session":
-            print(f"session_id={store.session_id} path={store.path} events={len(store.events())}")
+            print(palette.info(
+                f"session_id={store.session_id} path={store.path} events={len(store.events())}"
+            ))
             continue
         if line == "/reload":
             try:
@@ -116,38 +136,38 @@ def _run_repl(
                     approve_command=approve_fn,
                     reload=False,
                 )
-                print(f"Reloaded {len(reloaded)} modules: {', '.join(reloaded)}")
+                print(palette.ok(f"Reloaded {len(reloaded)} modules: {', '.join(reloaded)}"))
             except Exception as exc:
-                print(f"Reload failed: {exc}")
+                print(palette.error(f"Reload failed: {exc}"))
             continue
         if line.startswith("/model"):
             parts = line.split()
             if len(parts) < 2 or parts[1] not in ("gemini", "anthropic", "mock"):
-                print("Usage: /model <gemini|anthropic|mock> [model_name]")
+                print(palette.error("Usage: /model <gemini|anthropic|mock> [model_name]"))
                 continue
             backend = parts[1]
             model = parts[2] if len(parts) >= 3 else DEFAULT_MODELS[backend]
             try:
                 loop.switch_adapter(reloader.make_adapter(backend, model))
-                print(f"Switched adapter to {backend}:{model}")
+                print(palette.ok(f"Switched adapter to {backend}:{model}"))
             except Exception as exc:
-                print(f"Switch failed: {exc}")
+                print(palette.error(f"Switch failed: {exc}"))
             continue
         if line.startswith("/fork"):
             parts = line.split(maxsplit=1)
             event_id = parts[1] if len(parts) == 2 else None
             try:
                 dest = fork_transcript(store.path, up_to_event_id=event_id)
-                print(f"Forked transcript -> {dest}")
+                print(palette.ok(f"Forked transcript -> {dest}"))
             except Exception as exc:
-                print(f"Fork failed: {exc}")
+                print(palette.error(f"Fork failed: {exc}"))
             continue
 
         try:
             reply = loop.step(line)
-            print(f"\n{reply}")
+            print("\n" + palette.reply(reply))
         except Exception as exc:
-            print(f"\nError: {exc}")
+            print("\n" + palette.error(f"Error: {exc}"))
 
 
 def main() -> None:
@@ -171,8 +191,14 @@ def main() -> None:
     parser.add_argument(
         "--yes", action="store_true", help="Auto-approve run_command calls in interactive mode"
     )
+    color_group = parser.add_mutually_exclusive_group()
+    color_group.add_argument("--color", action="store_true", help="Force color output (overrides TTY check and NO_COLOR)")
+    color_group.add_argument("--no-color", action="store_true", help="Disable color output")
     parser.add_argument("prompt", nargs="?", default=None, help="Task prompt (omit for REPL)")
     args = parser.parse_args()
+
+    color_force: bool | None = True if args.color else (False if args.no_color else None)
+    palette = Palette.make(supports_color(sys.stdout, force=color_force))
 
     repo = args.repo.resolve()
     model = args.model or DEFAULT_MODELS[args.backend]
@@ -188,7 +214,7 @@ def main() -> None:
         if args.backend == "claude-cli":
             print("claude-cli is a single-shot oracle; pass a prompt or use --backend anthropic.", file=sys.stderr)
             sys.exit(2)
-        _run_repl(repo, session_path, args.backend, model, auto_approve=args.yes)
+        _run_repl(repo, session_path, args.backend, model, auto_approve=args.yes, palette=palette)
         return
 
     store = TranscriptStore(session_path)

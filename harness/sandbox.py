@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,10 +23,26 @@ class CommandRunner:
         *,
         timeout_seconds: int = 120,
         max_output_chars: int = 16_000,
+        force_color_env: bool = True,
     ) -> None:
         self.cwd = cwd.resolve()
         self.timeout_seconds = timeout_seconds
         self.max_output_chars = max_output_chars
+        self.force_color_env = force_color_env
+
+    def _subprocess_env(self) -> dict[str, str]:
+        """Child env with color hints so well-behaved CLIs still emit ANSI to a pipe.
+
+        We cannot create a TTY for the child without a pty (bigger change),
+        but many tools (ripgrep, pip, pytest, `ls --color=auto` via alias, gh,
+        anything using `colorama`/`rich`) honor these envvars.
+        """
+        env = dict(os.environ)
+        if self.force_color_env:
+            env.setdefault("FORCE_COLOR", "1")
+            env.setdefault("CLICOLOR_FORCE", "1")
+            env.setdefault("PY_COLORS", "1")
+        return env
 
     def _truncate(self, text: str) -> tuple[str, bool]:
         if len(text) <= self.max_output_chars:
@@ -44,6 +61,7 @@ class CommandRunner:
                 capture_output=True,
                 text=True,
                 timeout=self.timeout_seconds,
+                env=self._subprocess_env(),
             )
             stdout, out_trunc = self._truncate(proc.stdout)
             stderr, err_trunc = self._truncate(proc.stderr)

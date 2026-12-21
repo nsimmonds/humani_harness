@@ -12,13 +12,19 @@ EventKind = Literal["turn", "tool_result", "edit", "compaction", "external_run",
 
 
 def render_shell_event(payload: dict[str, Any]) -> str:
-    """How a user-run `!command` is shown to the model on its next turn."""
+    """How a user-run `!command` is shown to the model on its next turn.
+
+    ANSI escape sequences are stripped so model context is clean; the raw
+    bytes stay in the transcript event payload for human review.
+    """
+    from .ui import strip_ansi
+
     return (
         "[The user ran a shell command directly in the REPL]\n"
         f"$ {payload['command']}\n"
         f"exit_code={payload['exit_code']}\n"
-        f"stdout:\n{payload['stdout']}\n"
-        f"stderr:\n{payload['stderr']}"
+        f"stdout:\n{strip_ansi(payload['stdout'])}\n"
+        f"stderr:\n{strip_ansi(payload['stderr'])}"
     )
 
 

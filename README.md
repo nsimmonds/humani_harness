@@ -22,7 +22,9 @@ python3 cli.py
 
 ## Interactive REPL commands
 
-- `!<command>` — run a shell command in the workspace root without going through the model. Output prints to the terminal, is logged as a `shell` event, and is included in the model's context on your next prompt. Output is captured, so interactive programs (editors, pagers) won't work.
+- `!<command>` — run a shell command in the workspace root without going through the model. Output prints to the terminal with ANSI colors passed through (the model-facing copy has them stripped), is logged as a `shell` event, and is included in the model's context on your next prompt. The REPL also sets `FORCE_COLOR=1`, `CLICOLOR_FORCE=1`, and `PY_COLORS=1` for subprocesses so well-behaved CLIs still colorize when piped. Output is captured, so interactive programs (editors, pagers) won't work.
+
+Pass `--color` / `--no-color` to force the harness UI colors on or off; without either, it enables them on a TTY and respects `NO_COLOR`.
 - `/reload` — hot-reload `harness.*` modules from disk and rebuild the loop while keeping the same session transcript
 - `/model <gemini|anthropic|mock> [model_name]` — swap adapters mid-session
 - `/fork [event_id]` — branch the current JSONL transcript
