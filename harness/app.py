@@ -14,12 +14,20 @@ import os
 import sys
 import threading
 import uuid
-from dataclasses import dataclass
+
+try:  # POSIX terminal primitives for the single-key approval read
+    import termios
+    import tty
+except ImportError:  # pragma: no cover - non-POSIX
+    termios = None  # type: ignore[assignment]
+    tty = None  # type: ignore[assignment]
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
 from . import reloader
+from . import approvals as approvals_mod
 from .adapters.claude_cli_oracle import ClaudeCLIOracle
 from .core_loop import HarnessLoop
 from .progress import make_progress
@@ -86,28 +94,107 @@ def build_progress(color_force: bool | None):
 
 
 def make_approver(state: "ReplState"):
-    """Build an approval callback that colors the prompt per the palette.
+    """Build the approval callback.
 
-    If a Ctrl-B poller is attached to `state`, pause it for the duration of
-    `input()`. Without that, the poller thread and `input()` race for stdin
-    bytes and the user's `y` gets eaten -- the loop then sees an empty answer
-    and treats it as a "no".
+    Contract:
+      * Previously-approved patterns in `state.approvals` auto-approve.
+      * Otherwise prompt `[Y/n/(e)dit permissions]`. Enter defaults to yes.
+      * `e` opens the scope picker (narrowest selected to start); the chosen
+        pattern is added to `state.approvals` and the command is approved.
+      * `n` denies; EOF/KeyboardInterrupt deny.
+
+    An attached Ctrl-B poller is paused for the whole interaction so the
+    poller and the raw-mode read don't race for stdin bytes.
     """
 
     def _approve(command: str) -> bool:
+        if state.approvals.matches(command):
+            return True
+
         palette = state.palette
         header = palette.approval(f"[run_command] {command}")
-        prompt = palette.approval("Approve? [y/N]: ")
+        prompt = palette.approval("[Y/n/(e)dit permissions]: ")
         poller = state.poller
         pause_ctx = poller.paused() if poller is not None else contextlib.nullcontext()
+
         try:
             with pause_ctx:
-                ans = input(f"{header}\n{prompt}").strip().lower()
+                sys.stdout.write(header + "\n" + prompt)
+                sys.stdout.flush()
+                ans = _read_approval_key()
+                # In TTY (single-char) mode, give the user a newline back; in
+                # non-TTY (input() fallback), input() already consumed one.
+                if ans not in ("", None):
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+
+                if ans is None:
+                    # EOF / closed stdin: deny. A disconnected stdin must
+                    # never silently approve commands, "default yes" or not.
+                    return False
+                if ans in ("y", "Y", "\r", "\n", ""):
+                    return True
+                if ans in ("n", "N"):
+                    print(palette.info("Denied."))
+                    return False
+                if ans in ("e", "E"):
+                    scopes = approvals_mod.classify(command)
+                    picked = approvals_mod.pick_scope(scopes, palette=palette)
+                    if picked is None:
+                        print(palette.info("Cancelled; command not approved."))
+                        return False
+                    state.approvals.add(picked.pattern)
+                    print(palette.ok(
+                        f"Added session approval: {picked.label} "
+                        f"(pattern={picked.pattern!r})"
+                    ))
+                    return True
+                # Unrecognized key: treat as no.
+                print(palette.info(f"Unrecognized key {ans!r}; denied."))
+                return False
         except (EOFError, KeyboardInterrupt):
             return False
-        return ans in ("y", "yes")
 
     return _approve
+
+
+def _read_approval_key() -> str | None:
+    """Read one key from stdin.
+
+    * On a TTY, cbreak-reads a single byte; pressing Enter returns `""`.
+    * Off-TTY falls back to `input()` and returns the lowercased first
+      token so existing tests (and piped stdin) still work.
+    * Returns None on EOF/empty read so the caller can treat Enter-as-empty
+      and EOF the same way (both approve, matching "default yes").
+    """
+    stdin = sys.stdin
+    if not (hasattr(stdin, "isatty") and stdin.isatty()):
+        try:
+            return input().strip().lower()[:1]
+        except EOFError:
+            return None
+    try:
+        fd = stdin.fileno()
+        old_attrs = termios.tcgetattr(fd)
+    except (AttributeError, termios.error, ValueError):
+        try:
+            return input().strip().lower()[:1]
+        except EOFError:
+            return None
+    try:
+        tty.setcbreak(fd)
+        try:
+            raw = os.read(fd, 1)
+        except OSError:
+            return None
+        if not raw:
+            return None
+        return raw.decode("utf-8", errors="ignore")
+    finally:
+        try:
+            termios.tcsetattr(fd, termios.TCSAFLUSH, old_attrs)
+        except termios.error:  # pragma: no cover
+            pass
 
 
 # ---- REPL state + per-command handlers ------------------------------------
@@ -133,6 +220,10 @@ class ReplState:
     # The Ctrl-B poller is live only during a model turn. Approver reads it
     # through this attribute and pauses it around `input()`.
     poller: "CtrlBPoller | None" = None
+    # Session-scoped approvals granted via the `(e)dit permissions` picker.
+    approvals: approvals_mod.ApprovalStore = field(
+        default_factory=approvals_mod.ApprovalStore
+    )
 
 
 # Dispatcher return values. Strings (not enums) so a reloaded dispatcher stays

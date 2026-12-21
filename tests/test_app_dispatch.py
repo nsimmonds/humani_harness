@@ -349,7 +349,7 @@ class ApproverPausesPollerAroundInput(unittest.TestCase):
             record: list[str] = []
             state = self._make_state_with_fake_poller(Path(tmp), record)
             approver = app_mod.make_approver(state)
-            with mock.patch("builtins.input", lambda _prompt: "y"):
+            with mock.patch("builtins.input", lambda: "y"):
                 self.assertTrue(approver("ls -la"))
             self.assertEqual(record, ["enter", "exit"])
 
@@ -358,10 +358,17 @@ class ApproverPausesPollerAroundInput(unittest.TestCase):
             state = _state(Path(tmp))
             state.poller = None
             approver = app_mod.make_approver(state)
-            with mock.patch("builtins.input", lambda _prompt: "y"):
+            # Enter (empty line) defaults to yes.
+            with mock.patch("builtins.input", lambda: ""):
                 self.assertTrue(approver("ls"))
-            with mock.patch("builtins.input", lambda _prompt: "n"):
+            # Explicit `y` also approves.
+            with mock.patch("builtins.input", lambda: "y"):
+                self.assertTrue(approver("ls"))
+            # `n` denies.
+            with mock.patch("builtins.input", lambda: "n"):
                 self.assertFalse(approver("ls"))
+            # EOF denies (treated as cancel, not default-yes, so a disconnected
+            # stdin can't silently approve every command).
             with mock.patch("builtins.input", side_effect=EOFError):
                 self.assertFalse(approver("ls"))
 
