@@ -22,6 +22,7 @@ python3 cli.py
 
 ## Interactive REPL commands
 
+- `!<command>` — run a shell command in the workspace root without going through the model. Output prints to the terminal, is logged as a `shell` event, and is included in the model's context on your next prompt. Output is captured, so interactive programs (editors, pagers) won't work.
 - `/reload` — hot-reload `harness.*` modules from disk and rebuild the loop while keeping the same session transcript
 - `/model <gemini|anthropic|mock> [model_name]` — swap adapters mid-session
 - `/fork [event_id]` — branch the current JSONL transcript

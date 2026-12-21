@@ -73,7 +73,16 @@ class AnthropicAdapter:
         for msg in messages:
             role = msg.get("role")
             if role == "user":
-                wire.append({"role": "user", "content": msg.get("content", "")})
+                text = str(msg.get("content", ""))
+                # Merge back-to-back user messages (e.g. a `!` shell result then a prompt).
+                if wire and wire[-1]["role"] == "user":
+                    prev = wire[-1]["content"]
+                    if isinstance(prev, str):
+                        wire[-1]["content"] = f"{prev}\n\n{text}"
+                    else:
+                        prev.append({"type": "text", "text": text})
+                else:
+                    wire.append({"role": "user", "content": text})
             elif role == "assistant":
                 blocks: list[dict[str, Any]] = []
                 text = msg.get("content") or ""

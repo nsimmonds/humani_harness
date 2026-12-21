@@ -8,7 +8,18 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-EventKind = Literal["turn", "tool_result", "edit", "compaction", "external_run", "truncated"]
+EventKind = Literal["turn", "tool_result", "edit", "compaction", "external_run", "truncated", "shell"]
+
+
+def render_shell_event(payload: dict[str, Any]) -> str:
+    """How a user-run `!command` is shown to the model on its next turn."""
+    return (
+        "[The user ran a shell command directly in the REPL]\n"
+        f"$ {payload['command']}\n"
+        f"exit_code={payload['exit_code']}\n"
+        f"stdout:\n{payload['stdout']}\n"
+        f"stderr:\n{payload['stderr']}"
+    )
 
 
 @dataclass
@@ -115,6 +126,8 @@ class TranscriptStore:
                 if target_provider and ev.provider and ev.provider != target_provider:
                     msg.pop("reasoning", None)
                 messages.append(msg)
+            elif ev.kind == "shell":
+                messages.append({"role": "user", "content": render_shell_event(ev.payload)})
             elif ev.kind == "tool_result":
                 messages.append(
                     {

@@ -147,6 +147,42 @@ class SmokeTest(unittest.TestCase):
             tool_res = [e for e in store.events() if e.kind == "tool_result"][0]
             self.assertIn("truncated", tool_res.payload["content"])
 
+    def test_user_shell_is_logged_and_reaches_model_context(self) -> None:
+        from harness.adapters.anthropic_adapter import AnthropicAdapter
+        from harness.adapters.gemini_adapter import GeminiAdapter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = TranscriptStore(root / "s.jsonl", session_id="bang")
+            loop = HarnessLoop(
+                repo_root=root,
+                adapter=MockAdapter([TurnResult(text="first"), TurnResult(text="second")]),
+                transcript=store,
+                rules_loader=RulesLoader(root),
+                runner=CommandRunner(root),
+            )
+            loop.step("hi")
+            res = loop.run_user_shell("echo bang-output")
+            self.assertEqual(res.exit_code, 0)
+            loop.step("what did that print?")
+
+            shell_events = [e for e in store.events() if e.kind == "shell"]
+            self.assertEqual(len(shell_events), 1)
+            self.assertIsNone(shell_events[0].provider)
+
+            msgs = store.active_messages()
+            self.assertEqual([m["role"] for m in msgs], ["user", "assistant", "user", "user", "assistant"])
+            self.assertIn("bang-output", msgs[2]["content"])
+
+            # Both real adapters must merge the back-to-back user messages into one turn.
+            anth = AnthropicAdapter(client=object())._to_anthropic_messages(msgs[:4])
+            self.assertEqual([m["role"] for m in anth], ["user", "assistant", "user"])
+            self.assertIn("bang-output", anth[2]["content"])
+            self.assertIn("what did that print?", anth[2]["content"])
+            gem = GeminiAdapter(client=object())._to_gemini_contents(msgs[:4])
+            self.assertEqual([c["role"] for c in gem], ["user", "model", "user"])
+            self.assertEqual(len(gem[2]["parts"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

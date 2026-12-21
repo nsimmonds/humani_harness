@@ -5,7 +5,7 @@ from typing import Any, Callable
 
 from .adapters.base import ModelAdapter
 from .rules_loader import RulesLoader
-from .sandbox import CommandRunner
+from .sandbox import CommandResult, CommandRunner
 from .transcript import TranscriptStore
 
 
@@ -74,6 +74,25 @@ class HarnessLoop:
         return (
             f"{text[:head]}\n\n... [{omitted} chars truncated in {rel}] ...\n\n{text[-tail:]}"
         )
+
+    def run_user_shell(self, command: str) -> CommandResult:
+        """Run a command the user typed with `!` (no approval: the user typed it).
+
+        Logged as a `shell` event so it is auditable and visible to the model next turn.
+        """
+        res = self.runner.run(command)
+        self.transcript.append(
+            "shell",
+            {
+                "command": command,
+                "exit_code": res.exit_code,
+                "stdout": res.stdout,
+                "stderr": res.stderr,
+                "timed_out": res.timed_out,
+                "truncated": res.truncated,
+            },
+        )
+        return res
 
     def _dispatch_tool(self, name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
         edit_name = self.adapter.edit_tool_spec()["name"]

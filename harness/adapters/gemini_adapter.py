@@ -108,7 +108,14 @@ class GeminiAdapter:
         for msg in messages:
             role = msg.get("role")
             if role == "user":
-                contents.append({"role": "user", "parts": [{"text": str(msg.get("content", ""))}]})
+                part = {"text": str(msg.get("content", ""))}
+                # Merge back-to-back user text messages (e.g. a `!` shell result then a prompt).
+                if contents and contents[-1]["role"] == "user" and all(
+                    "text" in p for p in contents[-1]["parts"]
+                ):
+                    contents[-1]["parts"].append(part)
+                else:
+                    contents.append({"role": "user", "parts": [part]})
             elif role == "assistant":
                 parts: list[dict[str, Any]] = []
                 text = msg.get("content") or ""

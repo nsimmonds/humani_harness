@@ -69,7 +69,7 @@ def _run_repl(
         print(f"resumed: {prior} prior events in transcript")
     if history_path:
         print(f"line editing: {backend_name()} | history: {history_path}")
-    print("Commands: /reload, /model <backend> [model], /fork [event_id], /session, /quit")
+    print("Commands: !<shell cmd>, /reload, /model <backend> [model], /fork [event_id], /session, /quit")
 
     while True:
         try:
@@ -82,6 +82,23 @@ def _run_repl(
             continue
         if line in ("/quit", "/exit", "exit", "quit"):
             break
+        if line.startswith("!"):
+            cmd = line[1:].strip()
+            if not cmd:
+                print("Usage: !<shell command>  (runs in the workspace root; output is shared with the model)")
+                continue
+            try:
+                res = loop.run_user_shell(cmd)
+            except Exception as exc:
+                print(f"Shell failed: {exc}")
+                continue
+            if res.stdout:
+                print(res.stdout, end="" if res.stdout.endswith("\n") else "\n")
+            if res.stderr:
+                print(res.stderr, end="" if res.stderr.endswith("\n") else "\n", file=sys.stderr)
+            status = "timed out" if res.timed_out else f"exit {res.exit_code}"
+            print(f"[{status}{', output truncated' if res.truncated else ''}]")
+            continue
         if line == "/session":
             print(f"session_id={store.session_id} path={store.path} events={len(store.events())}")
             continue
