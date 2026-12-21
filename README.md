@@ -16,7 +16,7 @@ export ANTHROPIC_API_KEY="your-key-here"
 pip install google-genai
 export GEMINI_API_KEY="your-key-here"
 
-# Start interactive mode (defaults to anthropic:claude-sonnet-4-5)
+# Start interactive mode (defaults to anthropic:claude-opus-4-7)
 python3 cli.py
 ```
 
@@ -33,7 +33,7 @@ To pick up a previous session after restarting, use `--resume` (most recent file
 ## One-shot CLI usage
 
 ```bash
-# Default Anthropic API run (claude-sonnet-4-5)
+# Default Anthropic API run (claude-opus-4-7)
 python3 cli.py --repo . "summarize this repo"
 
 # Gemini API run

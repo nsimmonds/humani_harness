@@ -16,7 +16,7 @@ from harness.transcript import TranscriptStore, fork_transcript
 
 DEFAULT_MODELS = {
     "gemini": "gemini-helium",
-    "anthropic": "claude-sonnet-4-5",
+    "anthropic": "claude-opus-4-7",
     "mock": "mock-1",
     "claude-cli": "claude-cli",
 }

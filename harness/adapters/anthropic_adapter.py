@@ -14,7 +14,7 @@ class AnthropicAdapter:
 
     def __init__(
         self,
-        model: str = "claude-sonnet-4-5",
+        model: str = "claude-opus-4-7",
         *,
         context_limit: int = 200_000,
         max_tokens: int = 8_192,
