@@ -41,6 +41,7 @@ from .ui import Palette, supports_color
 DEFAULT_MODELS = {
     "gemini": "gemini-helium",
     "anthropic": "claude-opus-4-7",
+    "ollama": "qwen3:8b",
     "mock": "mock-1",
     "claude-cli": "claude-cli",
 }
@@ -327,8 +328,8 @@ def handle_reload(state: ReplState) -> None:
 def handle_model_switch(state: ReplState, line: str) -> None:
     palette = state.palette
     parts = line.split()
-    if len(parts) < 2 or parts[1] not in ("gemini", "anthropic", "mock"):
-        print(palette.error("Usage: /model <gemini|anthropic|mock> [model_name]"))
+    if len(parts) < 2 or parts[1] not in ("gemini", "anthropic", "ollama", "mock"):
+        print(palette.error("Usage: /model <gemini|anthropic|ollama|mock> [model_name]"))
         return
     state.backend = parts[1]
     state.model = parts[2] if len(parts) >= 3 else DEFAULT_MODELS[state.backend]
@@ -738,7 +739,7 @@ def build_argparser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--backend",
-        choices=("gemini", "anthropic", "mock", "claude-cli"),
+        choices=("gemini", "anthropic", "ollama", "mock", "claude-cli"),
         default="anthropic",
     )
     parser.add_argument("--model", default=None, help="Model ID (defaults per backend)")

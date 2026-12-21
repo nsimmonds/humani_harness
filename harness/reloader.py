@@ -35,6 +35,10 @@ def make_adapter(backend: str, model: str) -> Any:
         from harness.adapters.anthropic_adapter import AnthropicAdapter
 
         return AnthropicAdapter(model=model)
+    if backend == "ollama":
+        from harness.adapters.ollama_adapter import OllamaAdapter
+
+        return OllamaAdapter(model=model)
     from harness.adapters.mock_adapter import MockAdapter
 
     return MockAdapter([], name=model)
