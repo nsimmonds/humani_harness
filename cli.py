@@ -144,7 +144,7 @@ def main() -> None:
     parser.add_argument(
         "--backend",
         choices=("gemini", "anthropic", "mock", "claude-cli"),
-        default="gemini",
+        default="anthropic",
     )
     parser.add_argument("--model", default=None, help="Model ID (defaults per backend)")
     parser.add_argument("--constraints", type=Path, default=Path("evals/constraints_v1.md"))
@@ -169,7 +169,7 @@ def main() -> None:
 
     if args.interactive or args.prompt is None:
         if args.backend == "claude-cli":
-            print("claude-cli is a single-shot oracle; pass a prompt or use --backend gemini.", file=sys.stderr)
+            print("claude-cli is a single-shot oracle; pass a prompt or use --backend anthropic.", file=sys.stderr)
             sys.exit(2)
         _run_repl(repo, session_path, args.backend, model, auto_approve=args.yes)
         return

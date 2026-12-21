@@ -1,6 +1,6 @@
 # humani_harness
 
-A domain-neutral, model-agnostic coding agent harness in Python with Gemini API as the default backend, interactive REPL mode, live self-reload (`/reload`), on-the-fly adapter switching (`/model`), and auditable JSONL transcripts. No opaque reasoning blobs.
+A domain-neutral, model-agnostic coding agent harness in Python with the Anthropic API as the default backend (Gemini also supported), interactive REPL mode, live self-reload (`/reload`), on-the-fly adapter switching (`/model`), and auditable JSONL transcripts. No opaque reasoning blobs.
 
 ## Quick start
 
@@ -8,11 +8,15 @@ A domain-neutral, model-agnostic coding agent harness in Python with Gemini API 
 # Run tests (zero API spend)
 python3 -m unittest discover -s tests -v
 
-# Install Google Gen AI SDK for the default Gemini backend
+# Install the Anthropic SDK for the default backend
+pip install anthropic
+export ANTHROPIC_API_KEY="your-key-here"
+
+# Optional: Gemini backend (--backend gemini or /model gemini)
 pip install google-genai
 export GEMINI_API_KEY="your-key-here"
 
-# Start interactive mode (defaults to gemini:gemini-helium)
+# Start interactive mode (defaults to anthropic:claude-sonnet-4-5)
 python3 cli.py
 ```
 
@@ -29,12 +33,15 @@ To pick up a previous session after restarting, use `--resume` (most recent file
 ## One-shot CLI usage
 
 ```bash
-# Default Gemini API run (gemini-helium)
+# Default Anthropic API run (claude-sonnet-4-5)
 python3 cli.py --repo . "summarize this repo"
+
+# Gemini API run
+python3 cli.py --backend gemini --repo . "summarize this repo"
 
 # External oracle run using unmodified local claude CLI
 python3 cli.py --backend claude-cli --repo . --constraints evals/constraints_v1.md "your task"
 
-# Direct Anthropic API run
-python3 cli.py --backend anthropic --model claude-sonnet-4-5 --repo . "your task"
+# Anthropic API run with a specific model
+python3 cli.py --model claude-sonnet-4-5 --repo . "your task"
 ```
