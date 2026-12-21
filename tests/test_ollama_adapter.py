@@ -177,6 +177,25 @@ class OllamaStreamTest(unittest.TestCase):
         self.assertIn("nope.invalid", str(cm.exception))
         self.assertIn("ollama serve", str(cm.exception))
 
+    def test_404_model_not_found_surfaces_body_and_pull_hint(self) -> None:
+        import urllib.error
+        a = OllamaAdapter()
+        body = json.dumps({"error": "model 'qwen3:8b' not found, try pulling it first"})
+        http_err = urllib.error.HTTPError(
+            url=f"{a.host}/api/chat", code=404, msg="Not Found",
+            hdrs=None, fp=io.BytesIO(body.encode("utf-8")),
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=http_err):
+            with self.assertRaises(RuntimeError) as cm:
+                with a._post_stream({"model": "qwen3:8b", "messages": [], "tools": []}):
+                    pass
+        text = str(cm.exception)
+        self.assertIn("404", text)
+        self.assertIn("qwen3:8b", text)
+        self.assertIn("not found", text.lower())
+        # The pull hint tells the user exactly how to fix it.
+        self.assertIn("ollama pull qwen3:8b", text)
+
 
 class OllamaWiringTest(unittest.TestCase):
     """The new backend must be reachable through the same seams every other

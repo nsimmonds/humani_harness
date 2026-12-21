@@ -161,9 +161,28 @@ class OllamaAdapter:
         )
         try:
             return urllib.request.urlopen(req, timeout=self.timeout_seconds)
+        except urllib.error.HTTPError as exc:
+            # Server responded, but non-2xx. The useful text (e.g. "model
+            # 'qwen3:8b' not found, try pulling it first") is in the body.
+            body = ""
+            try:
+                body = exc.read().decode("utf-8", errors="replace").strip()
+            except Exception:
+                pass
+            detail = ""
+            try:
+                detail = json.loads(body).get("error", "") if body else ""
+            except json.JSONDecodeError:
+                detail = body
+            hint = ""
+            if exc.code == 404 and "not found" in detail.lower():
+                hint = f"  Run `ollama list` to see installed tags; pull with `ollama pull {payload.get('model', '')}`."
+            raise RuntimeError(
+                f"Ollama {exc.code} on {self.host}/api/chat: "
+                f"{detail or exc.reason}.{hint}"
+            ) from exc
         except urllib.error.URLError as exc:
-            # Surface a readable error -- a missing / not-running Ollama is
-            # by far the most common failure mode here.
+            # No response at all -- server unreachable.
             raise RuntimeError(
                 f"Ollama request to {self.host}/api/chat failed: {exc}. "
                 "Is `ollama serve` running? Set OLLAMA_HOST to point elsewhere."
