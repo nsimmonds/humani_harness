@@ -331,13 +331,21 @@ def handle_model_switch(state: ReplState, line: str) -> None:
     if len(parts) < 2 or parts[1] not in ("gemini", "anthropic", "ollama", "mock"):
         print(palette.error("Usage: /model <gemini|anthropic|ollama|mock> [model_name]"))
         return
-    state.backend = parts[1]
-    state.model = parts[2] if len(parts) >= 3 else DEFAULT_MODELS[state.backend]
+    # Build the adapter first; only commit state once the build succeeds.
+    # Previously state.backend/model were set before the build, so a failed
+    # /model (missing SDK, bad model id, etc.) left the loop running the
+    # old adapter under the wrong backend/model labels.
+    target_backend = parts[1]
+    target_model = parts[2] if len(parts) >= 3 else DEFAULT_MODELS[target_backend]
     try:
-        state.loop.switch_adapter(reloader.make_adapter(state.backend, state.model))
-        print(palette.ok(f"Switched adapter to {state.backend}:{state.model}"))
+        new_adapter = reloader.make_adapter(target_backend, target_model)
     except Exception as exc:
         print(palette.error(f"Switch failed: {exc}"))
+        return
+    state.backend = target_backend
+    state.model = target_model
+    state.loop.switch_adapter(new_adapter)
+    print(palette.ok(f"Switched adapter to {state.backend}:{state.model}"))
 
 
 def handle_fork(state: ReplState, line: str) -> None:

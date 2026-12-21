@@ -132,6 +132,42 @@ class LineBreakTokenInHandlePrompt(unittest.TestCase):
             self.assertEqual(captured, ["echo a///b"])
 
 
+class HandleModelSwitchFailure(unittest.TestCase):
+    """A failed /model (e.g. missing SDK) must not leave state pointing at
+    the new backend while the loop still runs the old adapter. And the
+    error should tell the user how to fix a missing SDK, not just that the
+    module is missing."""
+
+    def test_failed_switch_leaves_state_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            s = _state(Path(tmp))  # mock / mock-1
+            original_adapter = s.loop.adapter
+            buf = io.StringIO()
+            with mock.patch(
+                "harness.reloader.make_adapter",
+                side_effect=RuntimeError("anthropic backend needs the `anthropic` package: pip install anthropic"),
+            ), mock.patch("sys.stdout", buf):
+                app_mod.handle_model_switch(s, "/model anthropic")
+            self.assertEqual(s.backend, "mock")
+            self.assertEqual(s.model, "mock-1")
+            self.assertIs(s.loop.adapter, original_adapter)
+            self.assertIn("Switch failed", buf.getvalue())
+            self.assertIn("pip install anthropic", buf.getvalue())
+
+    def test_missing_sdk_import_error_becomes_pip_hint(self) -> None:
+        # reloader.make_adapter must translate a lazy-import ImportError
+        # into a RuntimeError naming the pip package to install.
+        import sys
+        from harness import reloader
+
+        # Simulate `anthropic` not being installed by injecting an ImportError
+        # on the lazy import inside make_adapter.
+        with mock.patch.dict(sys.modules, {"anthropic": None}):
+            with self.assertRaises(RuntimeError) as cm:
+                reloader.make_adapter("anthropic", "claude-opus-4-7")
+        self.assertIn("pip install anthropic", str(cm.exception))
+
+
 class HandlePromptReplyPrinting(unittest.TestCase):
     """Regression: the model's reply was shown twice on a TTY -- once by
     TextProgress streaming `text` deltas live, then again by handle_prompt

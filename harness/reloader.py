@@ -25,23 +25,43 @@ def reload_harness(package_prefix: str = "harness") -> list[str]:
     return reloaded
 
 
+_PIP_PACKAGE = {
+    "gemini": "google-genai",
+    "anthropic": "anthropic",
+}
+
+
 def make_adapter(backend: str, model: str) -> Any:
-    """Build an adapter from the *current* module objects, so a prior reload is honored."""
-    if backend == "gemini":
-        from harness.adapters.gemini_adapter import GeminiAdapter
+    """Build an adapter from the *current* module objects, so a prior reload is honored.
 
-        return GeminiAdapter(model=model)
-    if backend == "anthropic":
-        from harness.adapters.anthropic_adapter import AnthropicAdapter
+    Hosted-backend adapters lazy-import their SDK on construction. If the SDK
+    isn't installed we convert the raw ImportError (whose "No module named 'X'"
+    text is accurate but gives no fix) into a RuntimeError that names the
+    pip package to install. Ollama and mock have no external dep.
+    """
+    try:
+        if backend == "gemini":
+            from harness.adapters.gemini_adapter import GeminiAdapter
 
-        return AnthropicAdapter(model=model)
-    if backend == "ollama":
-        from harness.adapters.ollama_adapter import OllamaAdapter
+            return GeminiAdapter(model=model)
+        if backend == "anthropic":
+            from harness.adapters.anthropic_adapter import AnthropicAdapter
 
-        return OllamaAdapter(model=model)
-    from harness.adapters.mock_adapter import MockAdapter
+            return AnthropicAdapter(model=model)
+        if backend == "ollama":
+            from harness.adapters.ollama_adapter import OllamaAdapter
 
-    return MockAdapter([], name=model)
+            return OllamaAdapter(model=model)
+        from harness.adapters.mock_adapter import MockAdapter
+
+        return MockAdapter([], name=model)
+    except ImportError as exc:
+        pkg = _PIP_PACKAGE.get(backend)
+        if pkg:
+            raise RuntimeError(
+                f"{backend} backend needs the `{pkg}` package: pip install {pkg}"
+            ) from exc
+        raise
 
 
 def rebuild_loop(
