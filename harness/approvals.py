@@ -186,8 +186,6 @@ def pick_scope(
     """
     if not scopes:
         return None
-    if len(scopes) == 1:
-        return scopes[0]
 
     instream = instream if instream is not None else sys.stdin
     outstream = outstream if outstream is not None else sys.stdout
@@ -195,6 +193,11 @@ def pick_scope(
     if not (hasattr(instream, "isatty") and instream.isatty()):
         # Non-interactive: narrowest scope so nothing wider leaks through.
         return scopes[-1]
+
+    # Note: we intentionally render even when there is only one scope. A
+    # single-scope auto-return made pressing `e` silently approve a command
+    # with no visible picker -- not what the user expected when they asked
+    # to edit permissions. Showing the row forces an explicit Enter/Esc.
 
     try:
         import termios
@@ -228,6 +231,15 @@ def pick_scope(
 
     try:
         tty.setcbreak(fd)
+        # Drain anything that was queued between the approver's single-key
+        # read and this cbreak switch. Without this, a trailing Enter from
+        # someone typing `e⏎` shows up as "select current row" and the
+        # picker approves the (pre-highlighted narrowest) scope with no
+        # visible interaction.
+        try:
+            termios.tcflush(fd, termios.TCIFLUSH)
+        except termios.error:  # pragma: no cover
+            pass
         outstream.write(paint(
             "info",
             "Approve scope: ↑/↓ to choose, Enter to confirm, Esc to cancel.",

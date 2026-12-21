@@ -176,7 +176,8 @@ class PickScopeOffTtyTest(unittest.TestCase):
         assert picked is not None  # help type-checkers
         self.assertEqual(picked.pattern, "ls -la /tmp")
 
-    def test_single_scope_shortcut_skips_picker(self) -> None:
+    def test_single_scope_off_tty_still_returns_it(self) -> None:
+        # Off-TTY has no user to show a picker to; return the (only) scope.
         scopes = classify("ls")  # one scope
         picked = pick_scope(scopes, instream=io.StringIO(), outstream=io.StringIO())
         assert picked is not None
@@ -184,6 +185,48 @@ class PickScopeOffTtyTest(unittest.TestCase):
 
     def test_no_scopes_returns_none(self) -> None:
         self.assertIsNone(pick_scope([], instream=io.StringIO(), outstream=io.StringIO()))
+
+
+class PickerRaceGuardTest(unittest.TestCase):
+    """Regression: typing `e⏎` at the approval prompt used to let the
+    trailing Enter leak into the picker's first read and auto-select the
+    pre-highlighted scope. The picker must drain stdin before reading."""
+
+    def test_picker_calls_tcflush_tciflush_on_entry(self) -> None:
+        # We can't drive a real TTY from a unit test, but we can assert that
+        # when the picker takes the interactive path, it calls tcflush with
+        # TCIFLUSH to discard any pending input before the first key read.
+        import termios as real_termios
+
+        class FakeTTYStream:
+            def __init__(self): self._fd = 7
+            def isatty(self): return True
+            def fileno(self): return self._fd
+
+        scopes = classify("git log --oneline main")  # 4 scopes
+
+        # Patch termios functions the picker uses. We make tcgetattr succeed,
+        # setcbreak succeed, tcflush succeed, then feed a single Enter so
+        # the picker returns promptly without blocking.
+        with mock.patch("os.read", return_value=b"\r"), \
+             mock.patch("termios.tcgetattr", return_value=object()), \
+             mock.patch("termios.tcsetattr"), \
+             mock.patch("termios.tcflush") as flush, \
+             mock.patch("tty.setcbreak"):
+            picked = pick_scope(
+                scopes,
+                instream=FakeTTYStream(),
+                outstream=io.StringIO(),
+            )
+        # The drain must happen at least once (on entry), with TCIFLUSH.
+        self.assertGreaterEqual(flush.call_count, 1)
+        _, kwargs = flush.call_args_list[0][0], flush.call_args_list[0][1]
+        args = flush.call_args_list[0][0]
+        self.assertEqual(args[1], real_termios.TCIFLUSH)
+        # Enter on the pre-highlighted (narrowest) row still works as before.
+        self.assertIsNotNone(picked)
+        assert picked is not None
+        self.assertEqual(picked.pattern, "git log --oneline main")
 
 
 class ApproverWithApprovalsTest(unittest.TestCase):
