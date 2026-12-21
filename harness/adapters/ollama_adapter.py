@@ -39,6 +39,7 @@ class OllamaAdapter:
         *,
         host: str | None = None,
         token: str | None = None,
+        think: bool = False,
         context_limit: int = 32_768,
         max_output_tokens: int = 4096,
         compact_at_ratio: float = 0.75,
@@ -53,6 +54,17 @@ class OllamaAdapter:
         # behind nginx / Caddy with Authorization-header auth). None means
         # no Authorization header, which matches an un-fronted Ollama.
         self.token = token if token is not None else os.environ.get("OLLAMA_TOKEN") or None
+        # Qwen3 (and some other models) default to emitting lots of hidden
+        # `<think>` tokens before any content. Ollama surfaces that in a
+        # separate `thinking` field; the API lets you disable it with
+        # `think: false`. We default to off: the harness already asks for
+        # visible <scratchpad> reasoning and a tool-use workflow shouldn't
+        # burn its whole output budget on silent reasoning that then times
+        # out at the length cap. Set `think=True` (or OLLAMA_THINK=1) to
+        # re-enable. When on, thinking deltas are emitted as `thinking`
+        # progress events so the UI can show them.
+        env_think = (os.environ.get("OLLAMA_THINK") or "").strip().lower()
+        self.think = think if env_think == "" else env_think in ("1", "true", "yes", "on")
         self.context_limit = context_limit
         self.max_output_tokens = max_output_tokens
         self.compact_at_ratio = compact_at_ratio
@@ -205,6 +217,7 @@ class OllamaAdapter:
             "messages": wire_messages,
             "tools": self._to_ollama_tools(tools),
             "stream": True,
+            "think": self.think,
             "options": {"num_predict": self.max_output_tokens},
         }
 
@@ -228,6 +241,14 @@ class OllamaAdapter:
                 if delta:
                     text_parts.append(delta)
                     emit({"kind": "text", "delta": delta})
+                # Models with a reasoning channel (qwen3, deepseek-r1, ...)
+                # put their <think> chunks in a separate `thinking` field.
+                # Surface them as `thinking` progress events so they're
+                # visible (when enabled) rather than silently eating the
+                # output-token budget.
+                thinking = msg.get("thinking") or ""
+                if thinking:
+                    emit({"kind": "thinking", "delta": thinking})
                 # Tool calls: Ollama emits them in the final chunk for most
                 # models; a few stream partials. Keep the last non-empty set.
                 if msg.get("tool_calls"):

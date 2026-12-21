@@ -177,6 +177,53 @@ class OllamaStreamTest(unittest.TestCase):
         self.assertIn("nope.invalid", str(cm.exception))
         self.assertIn("ollama serve", str(cm.exception))
 
+    def test_thinking_field_is_emitted_as_thinking_event(self) -> None:
+        """Qwen3 / DeepSeek-R1 surface <think> content in a separate
+        `thinking` field. If we ignored it, the model could burn its whole
+        output budget in silence and tool calls would never arrive."""
+        lines = [
+            json.dumps({"message": {"content": "", "thinking": "weighing..."}, "done": False}),
+            json.dumps({"message": {"content": "done"}, "done": True,
+                        "prompt_eval_count": 1, "eval_count": 1}),
+        ]
+        a = OllamaAdapter()
+        events: list[dict] = []
+        with mock.patch.object(a, "_post_stream", return_value=_FakeResponse(lines)):
+            a.complete("sys", [], [], on_event=_record_events(events))
+        thinking_deltas = [e["delta"] for e in events if e["kind"] == "thinking"]
+        self.assertEqual(thinking_deltas, ["weighing..."])
+
+    def test_think_flag_is_off_by_default_and_sent_in_payload(self) -> None:
+        """Default is `think: false` so reasoning doesn't eat the output
+        budget. Any explicit value (ctor arg or OLLAMA_THINK env) goes on
+        the wire. We assert by capturing the payload the adapter posts."""
+        captured: dict = {}
+
+        def fake_post(payload):
+            captured["payload"] = payload
+            return _FakeResponse([json.dumps(
+                {"message": {"content": "ok"}, "done": True,
+                 "prompt_eval_count": 0, "eval_count": 0})])
+
+        a = OllamaAdapter()
+        with mock.patch.object(a, "_post_stream", side_effect=fake_post):
+            a.complete("sys", [], [])
+        self.assertIs(captured["payload"]["think"], False)
+
+        captured.clear()
+        a2 = OllamaAdapter(think=True)
+        with mock.patch.object(a2, "_post_stream", side_effect=fake_post):
+            a2.complete("sys", [], [])
+        self.assertIs(captured["payload"]["think"], True)
+
+        # Env opts in.
+        captured.clear()
+        with mock.patch.dict("os.environ", {"OLLAMA_THINK": "1"}, clear=False):
+            a3 = OllamaAdapter()
+        with mock.patch.object(a3, "_post_stream", side_effect=fake_post):
+            a3.complete("sys", [], [])
+        self.assertIs(captured["payload"]["think"], True)
+
     def test_404_model_not_found_surfaces_body_and_pull_hint(self) -> None:
         import urllib.error
         a = OllamaAdapter()
