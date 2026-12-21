@@ -26,7 +26,24 @@ class TranscriptStore:
     def __init__(self, path: Path, session_id: str | None = None) -> None:
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.session_id = session_id or uuid.uuid4().hex[:12]
+        self.session_id = session_id or self._existing_session_id() or uuid.uuid4().hex[:12]
+
+    def _existing_session_id(self) -> str | None:
+        """Session id of the last event in an existing file, so resumed sessions keep their id."""
+        if not self.path.is_file():
+            return None
+        last: str | None = None
+        with self.path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if line:
+                    last = line
+        if last is None:
+            return None
+        try:
+            return json.loads(last).get("session_id")
+        except json.JSONDecodeError:
+            return None
 
     def append(
         self,

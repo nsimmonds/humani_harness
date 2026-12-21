@@ -36,6 +36,9 @@ class GeminiAdapter:
         compact_at_ratio: float = 0.75,
         client: Any | None = None,
     ) -> None:
+        # `primary_model` is what we ask for every call; `name` is the model that
+        # actually served the last call (recorded as provenance in the transcript).
+        self.primary_model = model
         self.name = model
         self.fallback_models = tuple(m for m in fallback_models if m != model)
         self.retries_per_model = retries_per_model
@@ -155,7 +158,7 @@ class GeminiAdapter:
         return [{"function_declarations": decls}]
 
     def _generate_with_backoff(self, contents: list[dict[str, Any]], config: dict[str, Any]) -> tuple[str, Any]:
-        models = (self.name, *self.fallback_models)
+        models = (self.primary_model, *self.fallback_models)
         last_exc: Exception | None = None
         for model_id in models:
             for attempt in range(self.retries_per_model + 1):

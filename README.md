@@ -22,7 +22,9 @@ python3 cli.py
 - `/model <gemini|anthropic|mock> [model_name]` — swap adapters mid-session
 - `/fork [event_id]` — branch the current JSONL transcript
 - `/session` — show active session ID, file path, and event count
-- `/quit` — exit
+- `/quit` (or `exit`) — exit
+
+To pick up a previous session after restarting, use `--resume` (most recent file in `.harness_sessions/`) or `--session <path>`. The transcript is replayed as context and the session id is kept.
 
 ## One-shot CLI usage
 

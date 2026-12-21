@@ -25,6 +25,21 @@ def reload_harness(package_prefix: str = "harness") -> list[str]:
     return reloaded
 
 
+def make_adapter(backend: str, model: str) -> Any:
+    """Build an adapter from the *current* module objects, so a prior reload is honored."""
+    if backend == "gemini":
+        from harness.adapters.gemini_adapter import GeminiAdapter
+
+        return GeminiAdapter(model=model)
+    if backend == "anthropic":
+        from harness.adapters.anthropic_adapter import AnthropicAdapter
+
+        return AnthropicAdapter(model=model)
+    from harness.adapters.mock_adapter import MockAdapter
+
+    return MockAdapter([], name=model)
+
+
 def rebuild_loop(
     repo_root: Path,
     transcript_path: Path,
@@ -33,29 +48,24 @@ def rebuild_loop(
     model: str,
     *,
     approve_command: Any = None,
+    reload: bool = True,
 ) -> Any:
-    """Reload harness modules and re-instantiate HarnessLoop preserving session & history."""
-    reload_harness("harness")
+    """Re-instantiate HarnessLoop from current modules, preserving session & history.
 
-    from harness.adapters.anthropic_adapter import AnthropicAdapter
-    from harness.adapters.gemini_adapter import GeminiAdapter
-    from harness.adapters.mock_adapter import MockAdapter
+    Pass reload=False if the caller already ran reload_harness().
+    """
+    if reload:
+        reload_harness("harness")
+
     from harness.core_loop import HarnessLoop
     from harness.rules_loader import RulesLoader
     from harness.sandbox import CommandRunner
     from harness.transcript import TranscriptStore
 
-    if backend == "gemini":
-        adapter = GeminiAdapter(model=model)
-    elif backend == "anthropic":
-        adapter = AnthropicAdapter(model=model)
-    else:
-        adapter = MockAdapter([])
-
     store = TranscriptStore(transcript_path, session_id=session_id)
     return HarnessLoop(
         repo_root=repo_root,
-        adapter=adapter,
+        adapter=make_adapter(backend, model),
         transcript=store,
         rules_loader=RulesLoader(repo_root),
         runner=CommandRunner(repo_root),

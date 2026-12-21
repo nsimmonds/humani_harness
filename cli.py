@@ -6,12 +6,9 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from harness.adapters.anthropic_adapter import AnthropicAdapter
+import harness.reloader as reloader
 from harness.adapters.claude_cli_oracle import ClaudeCLIOracle
-from harness.adapters.gemini_adapter import GeminiAdapter
-from harness.adapters.mock_adapter import MockAdapter
 from harness.core_loop import HarnessLoop
-from harness.reloader import rebuild_loop, reload_harness
 from harness.repl_input import backend_name, enable_line_editing
 from harness.rules_loader import RulesLoader
 from harness.sandbox import CommandRunner
@@ -25,18 +22,18 @@ DEFAULT_MODELS = {
 }
 
 
+SESSIONS_DIR = Path(".harness_sessions")
+
+
+def _latest_session_path() -> Path | None:
+    candidates = [p for p in SESSIONS_DIR.glob("*.jsonl") if p.is_file()]
+    return max(candidates, key=lambda p: p.stat().st_mtime) if candidates else None
+
+
 def _default_session_path(backend: str) -> Path:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     short = uuid.uuid4().hex[:6]
-    return Path(".harness_sessions") / f"{stamp}-{backend}-{short}.jsonl"
-
-
-def _make_adapter(backend: str, model: str):
-    if backend == "gemini":
-        return GeminiAdapter(model=model)
-    if backend == "anthropic":
-        return AnthropicAdapter(model=model)
-    return MockAdapter([], name=model)
+    return SESSIONS_DIR / f"{stamp}-{backend}-{short}.jsonl"
 
 
 def _interactive_approve(command: str) -> bool:
@@ -58,7 +55,7 @@ def _run_repl(
     approve_fn = None if auto_approve else _interactive_approve
     loop = HarnessLoop(
         repo_root=repo,
-        adapter=_make_adapter(backend, model),
+        adapter=reloader.make_adapter(backend, model),
         transcript=store,
         rules_loader=RulesLoader(repo),
         runner=CommandRunner(repo),
@@ -67,6 +64,9 @@ def _run_repl(
     history_path = enable_line_editing()
     print(f"humani_harness interactive mode | backend={backend} model={model}")
     print(f"session={session_path} (id={store.session_id})")
+    prior = len(store.events())
+    if prior:
+        print(f"resumed: {prior} prior events in transcript")
     if history_path:
         print(f"line editing: {backend_name()} | history: {history_path}")
     print("Commands: /reload, /model <backend> [model], /fork [event_id], /session, /quit")
@@ -80,21 +80,24 @@ def _run_repl(
 
         if not line:
             continue
-        if line in ("/quit", "/exit"):
+        if line in ("/quit", "/exit", "exit", "quit"):
             break
         if line == "/session":
             print(f"session_id={store.session_id} path={store.path} events={len(store.events())}")
             continue
         if line == "/reload":
             try:
-                reloaded = reload_harness("harness")
-                loop = rebuild_loop(
+                # Call through the module object: reload_harness() reloads
+                # harness.reloader in place, so attribute lookups see new code.
+                reloaded = reloader.reload_harness("harness")
+                loop = reloader.rebuild_loop(
                     repo,
                     store.path,
                     store.session_id,
                     backend,
                     model,
                     approve_command=approve_fn,
+                    reload=False,
                 )
                 print(f"Reloaded {len(reloaded)} modules: {', '.join(reloaded)}")
             except Exception as exc:
@@ -108,7 +111,7 @@ def _run_repl(
             backend = parts[1]
             model = parts[2] if len(parts) >= 3 else DEFAULT_MODELS[backend]
             try:
-                loop.switch_adapter(_make_adapter(backend, model))
+                loop.switch_adapter(reloader.make_adapter(backend, model))
                 print(f"Switched adapter to {backend}:{model}")
             except Exception as exc:
                 print(f"Switch failed: {exc}")
@@ -133,7 +136,11 @@ def _run_repl(
 def main() -> None:
     parser = argparse.ArgumentParser(description="humani_harness — model-agnostic coding harness")
     parser.add_argument("--repo", type=Path, default=Path("."), help="Workspace root")
-    parser.add_argument("--session", type=Path, default=None, help="Session JSONL path")
+    session_group = parser.add_mutually_exclusive_group()
+    session_group.add_argument("--session", type=Path, default=None, help="Session JSONL path (resumes if it exists)")
+    session_group.add_argument(
+        "--resume", action="store_true", help=f"Resume the most recently modified session in {SESSIONS_DIR}/"
+    )
     parser.add_argument(
         "--backend",
         choices=("gemini", "anthropic", "mock", "claude-cli"),
@@ -152,7 +159,13 @@ def main() -> None:
 
     repo = args.repo.resolve()
     model = args.model or DEFAULT_MODELS[args.backend]
-    session_path = args.session or _default_session_path(args.backend)
+    session_path = args.session
+    if args.resume:
+        session_path = _latest_session_path()
+        if session_path is None:
+            print(f"No sessions found in {SESSIONS_DIR}/ to resume.", file=sys.stderr)
+            sys.exit(2)
+    session_path = session_path or _default_session_path(args.backend)
 
     if args.interactive or args.prompt is None:
         if args.backend == "claude-cli":
@@ -186,7 +199,7 @@ def main() -> None:
 
     loop = HarnessLoop(
         repo_root=repo,
-        adapter=_make_adapter(args.backend, model),
+        adapter=reloader.make_adapter(args.backend, model),
         transcript=store,
         rules_loader=RulesLoader(repo),
         runner=CommandRunner(repo),
