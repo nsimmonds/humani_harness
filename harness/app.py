@@ -371,7 +371,11 @@ def handle_prompt(state: ReplState, line: str, *, premium: bool = False) -> None
                 # Clear the handle before __exit__ tears the poller down, so
                 # any late approver call sees a None (and skips pausing).
                 state.poller = None
-        print("\n" + palette.reply(reply))
+        # TextProgress has already streamed the reply live; a second print
+        # here would double every assistant message. NullProgress (piped /
+        # non-TTY) hasn't shown anything, so we print the full reply then.
+        if not getattr(state.progress, "streams_text", False):
+            print("\n" + palette.reply(reply))
     except Exception as exc:
         print("\n" + palette.error(f"Error: {exc}"))
 

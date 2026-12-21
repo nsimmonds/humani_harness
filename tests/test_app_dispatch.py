@@ -132,6 +132,43 @@ class LineBreakTokenInHandlePrompt(unittest.TestCase):
             self.assertEqual(captured, ["echo a///b"])
 
 
+class HandlePromptReplyPrinting(unittest.TestCase):
+    """Regression: the model's reply was shown twice on a TTY -- once by
+    TextProgress streaming `text` deltas live, then again by handle_prompt
+    printing `reply` at turn end. handle_prompt must defer when the progress
+    formatter already streams text."""
+
+    def test_no_double_print_when_progress_streams_text(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            s = _state(Path(tmp))
+
+            class FakeStreamingProgress:
+                streams_text = True
+                def __call__(self, _event): pass
+
+            s.progress = FakeStreamingProgress()
+            buf = io.StringIO()
+            with mock.patch.object(s.loop, "step", return_value="hello world"):
+                with mock.patch("sys.stdout", buf):
+                    app_mod.handle_prompt(s, "hi")
+            self.assertNotIn("hello world", buf.getvalue())
+
+    def test_prints_reply_when_progress_does_not_stream(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            s = _state(Path(tmp))
+
+            class FakeNullProgress:
+                streams_text = False
+                def __call__(self, _event): pass
+
+            s.progress = FakeNullProgress()
+            buf = io.StringIO()
+            with mock.patch.object(s.loop, "step", return_value="hello world"):
+                with mock.patch("sys.stdout", buf):
+                    app_mod.handle_prompt(s, "hi")
+            self.assertIn("hello world", buf.getvalue())
+
+
 class PremiumPrefix(unittest.TestCase):
     """`!!<prompt>` triggers a one-shot adapter swap to the premium target
     (configured via HUMANI_PREMIUM_BACKEND / HUMANI_PREMIUM_MODEL), runs one

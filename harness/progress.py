@@ -19,6 +19,11 @@ from typing import Any, TextIO
 class NullProgress:
     """No-op formatter. Used in piped/non-TTY contexts and in tests."""
 
+    # Caller (handle_prompt) uses this flag to decide whether it also needs
+    # to print the final reply itself. False here: NullProgress shows nothing
+    # live, so the caller must print the full reply at turn end.
+    streams_text: bool = False
+
     def __call__(self, event: dict[str, Any]) -> None:  # pragma: no cover - trivial
         return None
 
@@ -46,6 +51,11 @@ class TextProgress:
     _SCRATCH_OPEN = "<scratchpad>"
     _SCRATCH_CLOSE = "</scratchpad>"
     _SPINNER_FRAMES = "|/-\\"
+
+    # Caller (handle_prompt) reads this to decide whether it must print the
+    # final reply itself. TextProgress already streams `text` events to the
+    # user live, so a second print would double every assistant reply.
+    streams_text: bool = True
 
     def __init__(
         self,
