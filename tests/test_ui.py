@@ -122,11 +122,12 @@ class WrapForReadlineTest(unittest.TestCase):
         self.assertNotIn("\x02", got)
 
     def test_no_backend_strips_too(self) -> None:
-        from harness.repl_input import wrap_for_readline
-        got = wrap_for_readline(self._colored_prompt(), backend=None)
-        # When backend_name() is None (no readline loaded) this strips.
-        # In the test process line editing isn't enabled, so this is the
-        # live path too.
+        from unittest import mock
+        from harness import repl_input
+        # Simulate "no line-editing backend detected" explicitly rather than
+        # relying on module state, which other tests may have populated.
+        with mock.patch.object(repl_input, "backend_name", return_value=None):
+            got = repl_input.wrap_for_readline(self._colored_prompt())
         self.assertEqual(got, "humani> ")
 
     def test_plain_text_passes_through_unchanged_on_every_backend(self) -> None:
@@ -137,6 +138,52 @@ class WrapForReadlineTest(unittest.TestCase):
                 "humani> ",
                 backend,
             )
+
+    def test_detection_prefers_library_version_when_doc_is_quiet(self) -> None:
+        """On some Python builds `readline.__doc__` doesn't mention libedit
+        even though the module IS libedit. The detection must fall back to
+        `_READLINE_LIBRARY_VERSION` (which libedit sets to something
+        containing 'EditLine'). And HUMANI_READLINE_BACKEND overrides both."""
+        import readline
+        from harness import repl_input
+
+        # Force a fresh install path.
+        if hasattr(repl_input.enable_line_editing, "_installed"):
+            delattr(repl_input.enable_line_editing, "_installed")
+        if hasattr(repl_input.enable_line_editing, "_backend"):
+            delattr(repl_input.enable_line_editing, "_backend")
+
+        import tempfile, os
+        from unittest import mock
+        from pathlib import Path
+
+        # Case 1: doc lies ("GNU"), but library version says EditLine -> libedit.
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(readline, "__doc__", "GNU readline wrapper"), \
+             mock.patch.object(readline, "_READLINE_LIBRARY_VERSION",
+                               "EditLine wrapper", create=True), \
+             mock.patch.dict(os.environ, {"HUMANI_READLINE_BACKEND": ""}, clear=False):
+            repl_input.enable_line_editing(history_path=Path(tmp) / "h")
+            self.assertEqual(repl_input.backend_name(), "libedit")
+            delattr(repl_input.enable_line_editing, "_installed")
+
+        # Case 2: both signals quiet -> default to GNU readline.
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(readline, "__doc__", "readline"), \
+             mock.patch.object(readline, "_READLINE_LIBRARY_VERSION",
+                               "GNU readline 8.2", create=True), \
+             mock.patch.dict(os.environ, {"HUMANI_READLINE_BACKEND": ""}, clear=False):
+            repl_input.enable_line_editing(history_path=Path(tmp) / "h")
+            self.assertEqual(repl_input.backend_name(), "readline")
+            delattr(repl_input.enable_line_editing, "_installed")
+
+        # Case 3: env override wins over everything.
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(readline, "__doc__", "libedit readline"), \
+             mock.patch.dict(os.environ, {"HUMANI_READLINE_BACKEND": "readline"}):
+            repl_input.enable_line_editing(history_path=Path(tmp) / "h")
+            self.assertEqual(repl_input.backend_name(), "readline")
+            delattr(repl_input.enable_line_editing, "_installed")
 
     def test_bracketing_handles_multiple_ansi_runs(self) -> None:
         """A prompt with more than one escape run must bracket each of them

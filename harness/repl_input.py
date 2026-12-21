@@ -36,7 +36,22 @@ def enable_line_editing(history_path: Path | None = None, max_history: int = 100
     # backends share a module name but use incompatible init-file syntax, and
     # libedit does not bind arrow keys to history by default. Detect and emit
     # the right dialect so up/down/left/right behave like a bash prompt.
-    is_libedit = "libedit" in (readline.__doc__ or "")
+    #
+    # The canonical check `"libedit" in readline.__doc__` is unreliable
+    # across Python packagings (the docstring wording has drifted): on some
+    # Homebrew Python 3.14 builds on macOS the docstring does NOT mention
+    # libedit, yet the module is libedit. A more robust signal is
+    # `_READLINE_LIBRARY_VERSION`, which GNU readline sets to a "GNU"-prefixed
+    # string and libedit sets to something containing "EditLine". Either
+    # signal is enough; HUMANI_READLINE_BACKEND=libedit|readline wins over
+    # both as an escape hatch when detection still misfires.
+    override = os.environ.get("HUMANI_READLINE_BACKEND", "").strip().lower()
+    if override in ("libedit", "readline"):
+        is_libedit = override == "libedit"
+    else:
+        doc = (readline.__doc__ or "").lower()
+        lib_ver = (getattr(readline, "_READLINE_LIBRARY_VERSION", "") or "").lower()
+        is_libedit = "libedit" in doc or "editline" in lib_ver
     try:
         if is_libedit:
             # editrc syntax: `bind <key-seq> <editor-command>`
