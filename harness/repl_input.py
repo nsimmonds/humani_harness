@@ -75,3 +75,39 @@ def enable_line_editing(history_path: Path | None = None, max_history: int = 100
 def backend_name() -> str | None:
     """Return 'libedit', 'readline', or None if line editing is not active."""
     return getattr(enable_line_editing, "_backend", None)
+
+
+def wrap_for_readline(text: str, backend: str | None = None) -> str:
+    """Return a version of `text` safe to pass to `input()` as a prompt.
+
+    `text` may contain ANSI color escapes. Different line-editor backends
+    have different (incompatible) conventions for what to do with them:
+
+    * **GNU readline** (Linux stock Python) counts every byte in the prompt
+      as a visible column unless you bracket the invisible bytes with
+      `\\x01...\\x02`. We apply that bracketing here so color is preserved
+      AND readline's column math stays right for history recall.
+
+    * **libedit** (the readline-API-compatible stand-in Apple ships on
+      macOS, which Homebrew Python links against) has no working
+      equivalent. Neither `\\x01...\\x02` nor the symmetric `\\x01...\\x01`
+      preserves color, and raw ANSI makes libedit miscount prompt width
+      so up-arrow history recall leaves stale characters glued to the
+      prompt. The least-bad fix is to strip the color from the prompt
+      itself; color everywhere else (banner, info, replies, approvals,
+      shell status) still goes through plain `print()` and is unaffected.
+
+    * **No readline available** (dumb terminal, Windows without
+      pyreadline3): strip color too -- the host can't render it anyway.
+
+    `backend` is for tests; production call sites leave it None and we
+    read the live backend via `backend_name()`.
+    """
+    if backend is None:
+        backend = backend_name()
+    if backend == "readline":
+        from .ui import _ANSI_RE
+        return _ANSI_RE.sub(lambda m: f"\x01{m.group(0)}\x02", text)
+    # libedit or no readline: plain prompt.
+    from .ui import strip_ansi
+    return strip_ansi(text)

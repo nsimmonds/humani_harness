@@ -31,7 +31,7 @@ from . import approvals as approvals_mod
 from .adapters.claude_cli_oracle import ClaudeCLIOracle
 from .core_loop import HarnessLoop
 from .progress import make_progress
-from .repl_input import backend_name, enable_line_editing
+from .repl_input import backend_name, enable_line_editing, wrap_for_readline
 from .rules_loader import RulesLoader
 from .sandbox import CommandRunner
 from .transcript import TranscriptStore, fork_transcript
@@ -663,7 +663,12 @@ def run_repl(
     _self = sys.modules[__name__]
     while True:
         try:
-            line = input("\n" + state.palette.prompt("humani> ")).strip()
+            # wrap_for_readline brackets or strips the ANSI color per the
+            # live line-editor backend. See its docstring for why libedit
+            # can't have both color-in-prompt and clean history recall.
+            line = input(
+                "\n" + wrap_for_readline(state.palette.prompt("humani> "))
+            ).strip()
         except (EOFError, KeyboardInterrupt):
             print("\nExiting.")
             break

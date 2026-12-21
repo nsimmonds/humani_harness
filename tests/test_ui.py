@@ -87,6 +87,72 @@ class ModelViewStripsAnsiTest(unittest.TestCase):
         self.assertIn("dir", rendered)
 
 
+class WrapForReadlineTest(unittest.TestCase):
+    """Per-backend handling of an ANSI-colored prompt passed to input().
+
+    GNU readline: bracket invisible bytes with \\x01...\\x02 so column
+    math is right and color still renders.
+    libedit: strip color -- the bracket conventions don't preserve both
+    color and correct width on macOS libedit.
+    No readline: strip too -- dumb terminals don't render color."""
+
+    def _colored_prompt(self) -> str:
+        from harness.ui import Palette
+        return Palette.make(True).prompt("humani> ")
+
+    def test_gnu_readline_brackets_each_ansi_run(self) -> None:
+        from harness.repl_input import wrap_for_readline
+        got = wrap_for_readline(self._colored_prompt(), backend="readline")
+        # Every ANSI escape in the input must be surrounded by \x01...\x02,
+        # and the human-visible "humani> " must survive unchanged.
+        self.assertIn("\x01\x1b[1;36m\x02", got)
+        self.assertIn("\x01\x1b[0m\x02", got)
+        self.assertIn("humani> ", got)
+        # No bare (unbracketed) ANSI escapes remain.
+        import re
+        stripped = re.sub(r"\x01[^\x02]*\x02", "", got)
+        self.assertNotIn("\x1b", stripped)
+
+    def test_libedit_strips_ansi_entirely(self) -> None:
+        from harness.repl_input import wrap_for_readline
+        got = wrap_for_readline(self._colored_prompt(), backend="libedit")
+        self.assertEqual(got, "humani> ")
+        self.assertNotIn("\x1b", got)
+        self.assertNotIn("\x01", got)
+        self.assertNotIn("\x02", got)
+
+    def test_no_backend_strips_too(self) -> None:
+        from harness.repl_input import wrap_for_readline
+        got = wrap_for_readline(self._colored_prompt(), backend=None)
+        # When backend_name() is None (no readline loaded) this strips.
+        # In the test process line editing isn't enabled, so this is the
+        # live path too.
+        self.assertEqual(got, "humani> ")
+
+    def test_plain_text_passes_through_unchanged_on_every_backend(self) -> None:
+        from harness.repl_input import wrap_for_readline
+        for backend in ("readline", "libedit", None):
+            self.assertEqual(
+                wrap_for_readline("humani> ", backend=backend),
+                "humani> ",
+                backend,
+            )
+
+    def test_bracketing_handles_multiple_ansi_runs(self) -> None:
+        """A prompt with more than one escape run must bracket each of them
+        separately -- otherwise one \\x02 at the end covers for all preceding
+        \\x01 markers, which readline would miscount."""
+        from harness.repl_input import wrap_for_readline
+        text = "\x1b[32mA\x1b[0m-\x1b[31mB\x1b[0m"
+        got = wrap_for_readline(text, backend="readline")
+        # Exactly four \\x01 / \\x02 pairs: one per ANSI escape.
+        self.assertEqual(got.count("\x01"), 4)
+        self.assertEqual(got.count("\x02"), 4)
+        self.assertIn("A", got)
+        self.assertIn("B", got)
+        self.assertIn("-", got)
+
+
 class SandboxEnvTest(unittest.TestCase):
     def test_subprocess_env_has_color_hints(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
