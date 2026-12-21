@@ -20,7 +20,9 @@ export GEMINI_API_KEY="your-key-here"
 # (--backend ollama or /model ollama). No pip install, no API key -- the
 # adapter uses stdlib urllib against a local Ollama server. Pull a model
 # first: `ollama pull qwen3:8b` (or llama3.1:8b, mistral:7b, deepseek-coder,
-# ...). Override the server with OLLAMA_HOST=host:port.
+# ...). Override the server with OLLAMA_HOST=host:port. For a protected
+# deployment (Ollama behind a reverse proxy that enforces auth), set
+# OLLAMA_TOKEN to have the adapter send `Authorization: Bearer <token>`.
 
 # Start interactive mode (defaults to anthropic:claude-opus-4-7)
 python3 cli.py

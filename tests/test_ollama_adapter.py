@@ -124,6 +124,47 @@ class OllamaStreamTest(unittest.TestCase):
             a = OllamaAdapter()
         self.assertEqual(a.host, "http://127.0.0.1:11434")
 
+    def test_bearer_token_sets_authorization_header(self) -> None:
+        # Capture the urllib Request the adapter builds; verify the
+        # Authorization header reflects the token source (kwarg beats env,
+        # env is used when kwarg is absent, no header when neither).
+        import urllib.error
+
+        captured: dict[str, dict] = {}
+
+        def fake_urlopen(req, timeout=None):
+            captured["headers"] = dict(req.headers)
+            raise urllib.error.URLError("stop after header capture")
+
+        cases = [
+            # (adapter_kwargs, env, expected_header_or_None)
+            ({"token": "explicit-abc"}, {}, "Bearer explicit-abc"),
+            ({}, {"OLLAMA_TOKEN": "env-xyz"}, "Bearer env-xyz"),
+            ({"token": "explicit-abc"}, {"OLLAMA_TOKEN": "env-xyz"},
+             "Bearer explicit-abc"),  # explicit wins
+            ({}, {}, None),
+        ]
+        for kwargs, env, expected in cases:
+            captured.clear()
+            with mock.patch.dict("os.environ", env, clear=False):
+                if "OLLAMA_TOKEN" not in env:
+                    os_env_patch = mock.patch.dict(
+                        "os.environ", {"OLLAMA_TOKEN": ""}, clear=False
+                    )
+                    os_env_patch.start()
+                try:
+                    a = OllamaAdapter(**kwargs)
+                finally:
+                    if "OLLAMA_TOKEN" not in env:
+                        os_env_patch.stop()
+            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                with self.assertRaises(RuntimeError):
+                    with a._post_stream({"model": a.name, "messages": [], "tools": []}):
+                        pass
+            # urllib normalizes header names (Authorization -> Authorization).
+            got = captured["headers"].get("Authorization")
+            self.assertEqual(got, expected, (kwargs, env))
+
     def test_connection_error_reports_host_and_hint(self) -> None:
         import urllib.error
         a = OllamaAdapter(host="http://nope.invalid:1")

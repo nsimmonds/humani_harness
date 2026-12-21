@@ -1,7 +1,9 @@
 """Ollama adapter for open-weight models (qwen, llama, mistral, deepseek, gemma, ...).
 
 Talks to a local Ollama server over HTTP: default `http://127.0.0.1:11434`,
-override with `OLLAMA_HOST`. No API key; stdlib `urllib` only.
+override with `OLLAMA_HOST`. Optional bearer token via `OLLAMA_TOKEN` for
+remote deployments behind a reverse proxy; Ollama itself has no auth, so
+the token is only sent if something in front of it asks for one.
 
 Streams `/api/chat` as NDJSON so `text` deltas reach the progress formatter
 live. Tool calls in Ollama's JSON tool protocol come in the final chunk and
@@ -36,6 +38,7 @@ class OllamaAdapter:
         model: str = "qwen3:8b",
         *,
         host: str | None = None,
+        token: str | None = None,
         context_limit: int = 32_768,
         max_output_tokens: int = 4096,
         compact_at_ratio: float = 0.75,
@@ -46,6 +49,10 @@ class OllamaAdapter:
         # Allow bare "host:port" in OLLAMA_HOST (Ollama's CLI accepts that).
         if "://" not in self.host:
             self.host = f"http://{self.host}"
+        # Optional bearer token for a protected deployment (e.g. Ollama
+        # behind nginx / Caddy with Authorization-header auth). None means
+        # no Authorization header, which matches an un-fronted Ollama.
+        self.token = token if token is not None else os.environ.get("OLLAMA_TOKEN") or None
         self.context_limit = context_limit
         self.max_output_tokens = max_output_tokens
         self.compact_at_ratio = compact_at_ratio
@@ -143,10 +150,13 @@ class OllamaAdapter:
     def _post_stream(self, payload: dict[str, Any]):
         """Open the streaming POST to /api/chat. Caller iterates lines."""
         data = json.dumps(payload).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
         req = urllib.request.Request(
             f"{self.host}/api/chat",
             data=data,
-            headers={"Content-Type": "application/json"},
+            headers=headers,
             method="POST",
         )
         try:
