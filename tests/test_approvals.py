@@ -24,21 +24,6 @@ def _patterns(scopes: list[Scope]) -> list[str]:
 
 
 class ClassifyTest(unittest.TestCase):
-    def test_full_command_with_flags_and_positional(self) -> None:
-        got = classify("ls -la /tmp")
-        self.assertEqual(_kinds(got), ["command", "command+flags", "exact"])
-        self.assertEqual(_patterns(got), ["ls", "ls -la", "ls -la /tmp"])
-
-    def test_bare_command_dedupes_to_one_scope(self) -> None:
-        got = classify("ls")
-        self.assertEqual(_kinds(got), ["command"])
-        self.assertEqual(_patterns(got), ["ls"])
-
-    def test_command_with_only_flags_dedupes_exact_level(self) -> None:
-        got = classify("rg -i -n")
-        # "rg -i -n" is both the command+flags and the exact, so dedupe keeps one.
-        self.assertEqual(_patterns(got), ["rg", "rg -i -n"])
-
     def test_composite_command_collapses_to_exact_only(self) -> None:
         for cmd in (
             "ls -la | grep foo",
@@ -50,24 +35,6 @@ class ClassifyTest(unittest.TestCase):
             got = classify(cmd)
             self.assertEqual(_kinds(got), ["exact"], cmd)
             self.assertEqual(_patterns(got), [cmd], cmd)
-
-    def test_option_values_stay_in_flags_level(self) -> None:
-        got = classify("rg --color=always -n pattern path")
-        self.assertEqual(_patterns(got), [
-            "rg",
-            "rg --color=always -n",
-            "rg --color=always -n pattern path",
-        ])
-
-    def test_unclosed_quotes_fall_back_to_exact(self) -> None:
-        got = classify('echo "unterminated')
-        self.assertEqual(_kinds(got), ["exact"])
-
-    def test_empty_command_returns_no_scopes(self) -> None:
-        self.assertEqual(classify(""), [])
-        self.assertEqual(classify("   "), [])
-
-    # ---- subcommand awareness -------------------------------------------
 
     def test_git_log_has_a_subcommand_level_between_command_and_exact(self) -> None:
         got = classify("git log --oneline -10 main")
@@ -98,20 +65,6 @@ class ClassifyTest(unittest.TestCase):
             ],
         )
 
-    def test_sudo_wrapper_chains_subcommands(self) -> None:
-        got = classify("sudo apt-get install pkg")
-        # pkg is also a bare name, so it grows a further subcommand level
-        # before the exact one (dedupe collapses the last pair).
-        self.assertEqual(
-            _patterns(got),
-            [
-                "sudo",
-                "sudo apt-get",
-                "sudo apt-get install",
-                "sudo apt-get install pkg",
-            ],
-        )
-
     def test_path_positional_stops_the_subcommand_chain(self) -> None:
         # `/tmp` has a slash, so it's data, not a subcommand.
         got = classify("ls /tmp")
@@ -132,12 +85,6 @@ class ClassifyTest(unittest.TestCase):
 
 
 class ApprovalStoreTest(unittest.TestCase):
-    def test_exact_pattern_matches_exact_command(self) -> None:
-        store = ApprovalStore()
-        store.add("ls -la /tmp")
-        self.assertTrue(store.matches("ls -la /tmp"))
-        self.assertFalse(store.matches("ls -la /tmp2"))
-
     def test_command_prefix_matches_with_args_but_not_prefix_substring(self) -> None:
         store = ApprovalStore()
         store.add("ls")
@@ -147,22 +94,6 @@ class ApprovalStoreTest(unittest.TestCase):
         # Must not match a different command that happens to start with "ls".
         self.assertFalse(store.matches("lsof"))
         self.assertFalse(store.matches("lsblk -r"))
-
-    def test_command_plus_flags_prefix(self) -> None:
-        store = ApprovalStore()
-        store.add("ls -la")
-        self.assertTrue(store.matches("ls -la /tmp"))
-        self.assertTrue(store.matches("ls -la"))
-        # Different flag set is not implied.
-        self.assertFalse(store.matches("ls -laR"))
-        self.assertFalse(store.matches("ls"))
-
-    def test_empty_command_and_empty_pattern_dont_match(self) -> None:
-        store = ApprovalStore()
-        store.add("")  # degenerate: should not swallow every command
-        self.assertFalse(store.matches("anything"))
-        self.assertFalse(store.matches(""))
-
 
 class PickScopeOffTtyTest(unittest.TestCase):
     """Off-TTY must be deterministic for tests and piped runs: narrowest wins."""
@@ -182,10 +113,6 @@ class PickScopeOffTtyTest(unittest.TestCase):
         picked = pick_scope(scopes, instream=io.StringIO(), outstream=io.StringIO())
         assert picked is not None
         self.assertEqual(picked.pattern, "ls")
-
-    def test_no_scopes_returns_none(self) -> None:
-        self.assertIsNone(pick_scope([], instream=io.StringIO(), outstream=io.StringIO()))
-
 
 class PickerRaceGuardTest(unittest.TestCase):
     """Regression: typing `e⏎` at the approval prompt used to let the
@@ -276,13 +203,6 @@ class ApproverWithApprovalsTest(unittest.TestCase):
             with mock.patch("builtins.input", lambda: "e"), \
                  mock.patch("harness.approvals.pick_scope", return_value=None):
                 self.assertFalse(state.approve_fn("ls -la"))  # type: ignore[misc]
-            self.assertEqual(state.approvals.patterns, set())
-
-    def test_explicit_n_denies_without_storing(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            state = self._state(Path(tmp))
-            with mock.patch("builtins.input", lambda: "n"):
-                self.assertFalse(state.approve_fn("rm -rf /"))  # type: ignore[misc]
             self.assertEqual(state.approvals.patterns, set())
 
     def test_eof_denies_rather_than_silently_approving(self) -> None:

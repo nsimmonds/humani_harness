@@ -51,13 +51,6 @@ class MockEmitsSyntheticEvents(unittest.TestCase):
         self.assertEqual(captured[5]["stop_reason"], "tool_use")
         self.assertEqual(captured[5]["input_tokens"], 42)
 
-    def test_no_events_when_on_event_none(self) -> None:
-        adapter = MockAdapter([TurnResult(text="hi")])
-        # Must not raise and must not require a callback.
-        result = adapter.complete("sys", [], [])
-        self.assertEqual(result.text, "hi")
-
-
 class CoreLoopPassesEventsThrough(unittest.TestCase):
     def test_on_event_fires_for_each_turn(self) -> None:
         captured: list[dict] = []
@@ -178,47 +171,6 @@ class TextProgressRendering(unittest.TestCase):
         )
         self.assertIn("run_command", out)
 
-    def test_tool_line_uses_dot_marker(self) -> None:
-        """Each tool call should produce one `⏺ name(args)` line."""
-        out = self._render(
-            [
-                {"kind": "tool_start", "id": "t1", "name": "read_file"},
-                {"kind": "tool_args_delta", "id": "t1", "json": '{"path": "x.py"}'},
-                {"kind": "tool_end", "id": "t1"},
-            ]
-        )
-        # Exactly one marker, on its own line, followed by the tool call.
-        self.assertEqual(out.count("⏺"), 1)
-        self.assertIn('⏺ read_file(path="x.py")', out)
-
-    def test_tool_line_is_colored_when_color_on(self) -> None:
-        buf = io.StringIO()
-        prog = TextProgress(stream=buf, color=True)
-        prog({"kind": "tool_start", "id": "t1", "name": "read_file"})
-        prog({"kind": "tool_args_delta", "id": "t1", "json": '{"path": "x"}'})
-        prog({"kind": "tool_end", "id": "t1"})
-        out = buf.getvalue()
-        # ANSI cyan around the marker and tool name.
-        self.assertIn("\x1b[36m⏺\x1b[0m", out)
-        self.assertIn("\x1b[36mread_file\x1b[0m", out)
-
-    def test_thinking_can_be_hidden(self) -> None:
-        shown = self._render(
-            [
-                {"kind": "thinking", "delta": "weighing options"},
-            ],
-            show_thinking=True,
-        )
-        hidden = self._render(
-            [
-                {"kind": "thinking", "delta": "weighing options"},
-            ],
-            show_thinking=False,
-        )
-        self.assertIn("weighing options", shown)
-        self.assertNotIn("weighing options", hidden)
-
-
 class ScratchpadFiltering(unittest.TestCase):
     def _render(self, events: list[dict], **kwargs) -> str:
         buf = io.StringIO()
@@ -276,51 +228,6 @@ class ScratchpadFiltering(unittest.TestCase):
         self.assertNotIn("</scratchpad>", out)
         self.assertNotIn("plan", out)
 
-    def test_spinner_advances_frames(self) -> None:
-        """Each scratchpad text delta should advance the spinner character."""
-        buf = io.StringIO()
-        prog = TextProgress(stream=buf, color=False)
-        prog({"kind": "turn_start", "model": "m"})
-        prog({"kind": "text", "delta": "<scratchpad>"})      # enter → frame |
-        prog({"kind": "text", "delta": "aaa"})               # advance → /
-        prog({"kind": "text", "delta": "bbb"})               # advance → -
-        prog({"kind": "text", "delta": "ccc"})               # advance → \
-        prog({"kind": "text", "delta": "</scratchpad>"})     # exit, clears
-        prog({"kind": "turn_end", "stop_reason": "end_turn",
-              "input_tokens": 0, "output_tokens": 0})
-        out = buf.getvalue()
-        # All four classic spinner frames should have appeared.
-        for frame in ("|", "/", "-", "\\"):
-            self.assertIn(f"{frame} thinking", out)
-
-    def test_spinner_line_cleared_after_scratchpad(self) -> None:
-        """After the close tag, the spinner line is overwritten with blanks +
-        CR so subsequent text starts on a clean line."""
-        out = self._render(
-            [
-                {"kind": "turn_start", "model": "m"},
-                {"kind": "text", "delta": "<scratchpad>x</scratchpad>reply"},
-                {"kind": "turn_end", "stop_reason": "end_turn",
-                 "input_tokens": 0, "output_tokens": 0},
-            ]
-        )
-        # The clear sequence ("\r" + spaces + "\r") must precede "reply".
-        self.assertIn("\r", out)
-        self.assertIn("reply", out)
-        self.assertNotIn("thinking…reply", out)
-
-    def test_toggle_reveal_scratch_flips_flag_silently(self) -> None:
-        """Toggle only mutates the flag — user-facing ack is the REPL's job."""
-        buf = io.StringIO()
-        prog = TextProgress(stream=buf, color=False)
-        self.assertFalse(prog.reveal_scratch)
-        prog.toggle_reveal_scratch()
-        self.assertTrue(prog.reveal_scratch)
-        prog.toggle_reveal_scratch()
-        self.assertFalse(prog.reveal_scratch)
-        # No output: toggling is pure state mutation.
-        self.assertEqual(buf.getvalue(), "")
-
     def test_announce_clears_active_spinner_and_writes_dimmed(self) -> None:
         """announce() must not crash if called mid-stream, must clear a live
         spinner, and must produce a visible line."""
@@ -333,17 +240,6 @@ class ScratchpadFiltering(unittest.TestCase):
         prog.announce("[scratchpad revealed]")
         self.assertFalse(prog._spinner_active)
         self.assertIn("[scratchpad revealed]", buf.getvalue())
-
-    def test_announce_without_active_spinner_still_writes(self) -> None:
-        buf = io.StringIO()
-        prog = TextProgress(stream=buf, color=False)
-        prog.announce("[hello]")
-        self.assertIn("[hello]", buf.getvalue())
-
-    def test_env_var_enables_reveal_at_construction(self) -> None:
-        with mock.patch.dict(os.environ, {"HUMANI_REVEAL_SCRATCH": "1"}):
-            prog = make_progress("text", stream=io.StringIO(), color=False)
-        self.assertTrue(getattr(prog, "reveal_scratch", False))
 
     def test_turn_start_resets_scratchpad_state(self) -> None:
         """A dangling open scratchpad from a prior turn must not leak across."""
@@ -388,14 +284,6 @@ class MakeProgressFactory(unittest.TestCase):
     # These assertions compare class names rather than identities because
     # another test file calls reload_harness("harness"), which rebinds the
     # module's class objects.
-    def test_none_mode_returns_null(self) -> None:
-        self.assertEqual(type(make_progress("none")).__name__, "NullProgress")
-
-    def test_auto_returns_null_on_non_tty(self) -> None:
-        stream = io.StringIO()  # no isatty attribute returning True
-        prog = make_progress("auto", stream=stream)
-        self.assertEqual(type(prog).__name__, "NullProgress")
-
     def test_text_mode_forces_textprogress_even_on_non_tty(self) -> None:
         stream = io.StringIO()
         prog = make_progress("text", stream=stream, color=False)

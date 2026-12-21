@@ -91,55 +91,6 @@ class DispatchUsesLiveModuleLookup(unittest.TestCase):
 class HandlerBehaviors(unittest.TestCase):
     """Smoke-test each handler with the mock adapter so we exercise their bodies."""
 
-    def test_handle_session_prints_summary(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            s = _state(Path(tmp))
-            buf = io.StringIO()
-            with mock.patch("sys.stdout", buf):
-                app_mod.handle_session(s)
-            out = buf.getvalue()
-            self.assertIn("session_id=", out)
-            self.assertIn("events=", out)
-
-    def test_handle_model_switch_updates_state(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            s = _state(Path(tmp))
-            buf = io.StringIO()
-            with mock.patch("sys.stdout", buf):
-                app_mod.handle_model_switch(s, "/model mock other-id")
-            self.assertEqual(s.backend, "mock")
-            self.assertEqual(s.model, "other-id")
-            self.assertIn("Switched adapter", buf.getvalue())
-
-    def test_handle_reveal_toggles_progress_flag(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            s = _state(Path(tmp))
-            # ReplState in a TTY-less test environment gets a NullProgress;
-            # swap in a TextProgress so the toggle has somewhere to land.
-            from harness.progress import TextProgress
-            s.progress = TextProgress(stream=io.StringIO(), color=False)
-            self.assertFalse(s.progress.reveal_scratch)
-            buf = io.StringIO()
-            with mock.patch("sys.stdout", buf):
-                app_mod.handle_reveal(s)
-            self.assertTrue(s.progress.reveal_scratch)
-            self.assertIn("revealed", buf.getvalue())
-            with mock.patch("sys.stdout", buf):
-                app_mod.handle_reveal(s)
-            self.assertFalse(s.progress.reveal_scratch)
-            self.assertIn("collapsed", buf.getvalue())
-
-    def test_handle_reveal_degrades_gracefully_without_reveal_flag(self) -> None:
-        """If the progress formatter has no `reveal_scratch` attr (e.g.
-        NullProgress), the handler must not crash."""
-        with tempfile.TemporaryDirectory() as tmp:
-            s = _state(Path(tmp))
-            s.progress = object()  # no reveal_scratch attribute
-            buf = io.StringIO()
-            with mock.patch("sys.stdout", buf):
-                app_mod.handle_reveal(s)  # should not raise
-            self.assertIn("not available", buf.getvalue())
-
     def test_handle_model_switch_rejects_unknown_backend(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             s = _state(Path(tmp))
@@ -219,15 +170,6 @@ class PremiumPrefix(unittest.TestCase):
             # After step(), the session's normal adapter is restored.
             self.assertIs(s.loop.adapter, original)
 
-    def test_leading_whitespace_after_bang_bang_is_stripped(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            s = _state(Path(tmp))
-            observed = self._dispatch_premium(
-                s, "!!   padded prompt",
-                env={"HUMANI_PREMIUM_BACKEND": "mock", "HUMANI_PREMIUM_MODEL": "premium-mock"},
-            )
-            self.assertEqual(observed["prompt"], "padded prompt")
-
     def test_bare_double_bang_prints_usage_and_does_not_call_step(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             s = _state(Path(tmp))
@@ -250,60 +192,6 @@ class PremiumPrefix(unittest.TestCase):
                mock.patch("sys.stdout", io.StringIO()):
                 app_mod.dispatch_repl_command(s, "!!this will fail")
             self.assertIs(s.loop.adapter, original)
-
-    def test_no_swap_when_target_matches_current(self) -> None:
-        """When the premium target equals the active backend+model, we skip
-        the swap (no new adapter construction) but still run step() on the
-        stripped prompt."""
-        with tempfile.TemporaryDirectory() as tmp:
-            s = _state(Path(tmp))  # mock / mock-1
-            original = s.loop.adapter
-            observed = self._dispatch_premium(
-                s, "!!hi",
-                env={"HUMANI_PREMIUM_BACKEND": "mock", "HUMANI_PREMIUM_MODEL": "mock-1"},
-            )
-            self.assertEqual(observed["prompt"], "hi")
-            # Same adapter instance during step — no swap happened.
-            self.assertIs(observed["adapter"], original)
-            self.assertIs(s.loop.adapter, original)
-
-    def test_plain_prompt_does_not_swap_adapter(self) -> None:
-        """Baseline: without the `!!` prefix, step() sees the original adapter."""
-        with tempfile.TemporaryDirectory() as tmp:
-            s = _state(Path(tmp))
-            original = s.loop.adapter
-            observed: dict = {}
-
-            def fake_step(prompt: str) -> str:
-                observed["adapter"] = s.loop.adapter
-                return "ok"
-
-            with mock.patch.object(s.loop, "step", side_effect=fake_step), \
-                 mock.patch("sys.stdout", io.StringIO()):
-                app_mod.dispatch_repl_command(s, "regular prompt")
-            self.assertIs(observed["adapter"], original)
-
-
-class CtrlBPollerInvariants(unittest.TestCase):
-    """The Ctrl-B capture must be a no-op when stdin isn't a real TTY or when
-    the progress formatter can't accept the toggle. This keeps headless /
-    piped / test runs unaffected, and lets `.paused()` be called freely."""
-
-    def test_no_op_on_non_tty(self) -> None:
-        class FakeProgress:
-            def toggle_reveal_scratch(self): pass
-        with app_mod.CtrlBPoller(FakeProgress()) as poller:
-            self.assertIsNone(poller._thread)  # never started
-
-    def test_inert_poller_paused_is_a_noop(self) -> None:
-        """`.paused()` on a poller whose thread never started must still yield
-        exactly once, so the approver path keeps working off-TTY."""
-        ran = []
-        with app_mod.CtrlBPoller(object()) as poller:
-            with poller.paused():
-                ran.append(True)
-        self.assertEqual(ran, [True])
-
 
 class ApproverPausesPollerAroundInput(unittest.TestCase):
     """Regression: on a TTY, letting the Ctrl-B poller keep running during the

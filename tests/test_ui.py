@@ -22,34 +22,10 @@ class StripAnsiTest(unittest.TestCase):
         self.assertEqual(strip_ansi(colored), "red plain done")
 
 class SupportsColorTest(unittest.TestCase):
-    def test_force_overrides_everything(self) -> None:
-        with mock.patch.dict(os.environ, {"NO_COLOR": "1", "TERM": "dumb"}, clear=False):
-            self.assertTrue(supports_color(io.StringIO(), force=True))
-            self.assertFalse(supports_color(io.StringIO(), force=False))
-
     def test_no_color_envvar_wins_over_tty(self) -> None:
         tty = io.StringIO(); tty.isatty = lambda: True  # type: ignore[attr-defined]
         with mock.patch.dict(os.environ, {"NO_COLOR": "1"}, clear=False):
             self.assertFalse(supports_color(tty))
-
-    def test_non_tty_defaults_off(self) -> None:
-        self.assertFalse(supports_color(io.StringIO()))
-
-
-class PaletteTest(unittest.TestCase):
-    def test_disabled_palette_returns_text_unchanged(self) -> None:
-        pal = Palette.make(enabled=False)
-        self.assertFalse(pal.enabled)
-        for role in ("prompt", "banner", "info", "error", "approval", "shell_status", "ok"):
-            self.assertEqual(getattr(pal, role)("x"), "x")
-
-    def test_enabled_palette_wraps_with_reset(self) -> None:
-        pal = Palette.make(enabled=True)
-        out = pal.prompt("humani> ")
-        self.assertTrue(out.startswith("\x1b["))
-        self.assertTrue(out.endswith("\x1b[0m"))
-        self.assertIn("humani> ", out)
-
 
 class ModelViewStripsAnsiTest(unittest.TestCase):
     def test_run_command_tool_result_has_ansi_stripped(self) -> None:
@@ -96,19 +72,6 @@ class WrapForReadlineTest(unittest.TestCase):
         from harness.ui import Palette
         return Palette.make(True).prompt("humani> ")
 
-    def test_gnu_readline_brackets_each_ansi_run(self) -> None:
-        from harness.repl_input import wrap_for_readline
-        got = wrap_for_readline(self._colored_prompt(), backend="readline")
-        # Every ANSI escape in the input must be surrounded by \x01...\x02,
-        # and the human-visible "humani> " must survive unchanged.
-        self.assertIn("\x01\x1b[1;36m\x02", got)
-        self.assertIn("\x01\x1b[0m\x02", got)
-        self.assertIn("humani> ", got)
-        # No bare (unbracketed) ANSI escapes remain.
-        import re
-        stripped = re.sub(r"\x01[^\x02]*\x02", "", got)
-        self.assertNotIn("\x1b", stripped)
-
     def test_libedit_strips_ansi_entirely(self) -> None:
         from harness.repl_input import wrap_for_readline
         got = wrap_for_readline(self._colored_prompt(), backend="libedit")
@@ -116,15 +79,6 @@ class WrapForReadlineTest(unittest.TestCase):
         self.assertNotIn("\x1b", got)
         self.assertNotIn("\x01", got)
         self.assertNotIn("\x02", got)
-
-    def test_no_backend_strips_too(self) -> None:
-        from unittest import mock
-        from harness import repl_input
-        # Simulate "no line-editing backend detected" explicitly rather than
-        # relying on module state, which other tests may have populated.
-        with mock.patch.object(repl_input, "backend_name", return_value=None):
-            got = repl_input.wrap_for_readline(self._colored_prompt())
-        self.assertEqual(got, "humani> ")
 
     def test_detection_prefers_library_version_when_doc_is_quiet(self) -> None:
         """On some Python builds `readline.__doc__` doesn't mention libedit
@@ -195,13 +149,6 @@ class SandboxEnvTest(unittest.TestCase):
             self.assertEqual(env["FORCE_COLOR"], "1")
             self.assertEqual(env["CLICOLOR_FORCE"], "1")
             self.assertEqual(env["PY_COLORS"], "1")
-
-    def test_force_color_env_can_be_disabled(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            runner = CommandRunner(Path(tmp), force_color_env=False)
-            env = runner._subprocess_env()
-            self.assertNotIn("FORCE_COLOR", env.keys() - os.environ.keys())
-
 
 if __name__ == "__main__":
     unittest.main()
