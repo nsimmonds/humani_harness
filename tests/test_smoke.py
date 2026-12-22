@@ -298,6 +298,27 @@ class OrphanToolUseHealing(unittest.TestCase):
             "turn", {"message": {"role": "user", "content": "keep going"}},
         )
 
+    def test_orphan_tool_result_without_matching_tool_use_is_absorbed(self) -> None:
+        """Mirror of the prior bug: compaction drops the assistant turn that
+        issued a tool_use but keeps its tool_result. The resulting stream
+        starts with a tool-role message whose id has no preceding tool_use
+        and Anthropic refuses it. We convert the orphan to a user message so
+        the content survives and the wire payload is valid."""
+        from harness.transcript import heal_orphan_tool_calls
+        messages = [
+            {"role": "user", "content": "[Compacted N earlier messages]"},
+            {"role": "tool", "tool_call_id": "orphan_1", "name": "run_command",
+             "content": "total 42", "is_error": False},
+            {"role": "user", "content": "keep going"},
+        ]
+        healed = heal_orphan_tool_calls(messages)
+        self.assertEqual([m["role"] for m in healed], ["user", "user", "user"])
+        # The orphan's content survives as user text, with a labeling prefix.
+        self.assertIn("total 42", healed[1]["content"])
+        self.assertIn("orphan tool_result", healed[1]["content"])
+        # No tool-role messages in the output -- nothing to mismatch.
+        self.assertFalse(any(m.get("role") == "tool" for m in healed))
+
     def test_active_messages_synthesizes_tool_result_for_orphan(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "s.jsonl"

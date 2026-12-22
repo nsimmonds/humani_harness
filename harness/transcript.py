@@ -232,58 +232,66 @@ _ORPHAN_PLACEHOLDER = "[harness: tool call did not complete; synthetic placehold
 
 
 def heal_orphan_tool_calls(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Insert a synthetic tool_result for any tool_use that isn't followed by
-    a matching tool_result.
+    """Fix both directions of tool_use / tool_result mismatch on the wire.
 
-    Anthropic refuses a transcript where a `tool_use` block has no
-    corresponding `tool_result` right after:
+    Anthropic refuses either kind of orphan:
+      * `tool_use` with no following `tool_result`  (interrupted dispatch)
+      * `tool_result` with no preceding `tool_use`  (compaction truncated
+        the assistant turn that issued the call)
 
-        400 messages.N: `tool_use` ids were found without `tool_result`
-        blocks immediately after
-
-    That can happen if the dispatch loop was interrupted (Ctrl-C, OS error,
-    a bug in a tool handler) between appending the assistant turn and
-    appending its tool_results. Rather than refusing to continue, we patch
-    the in-memory message list so the wire payload is valid; the transcript
-    on disk is left untouched (append-only invariant preserved).
-
-    Walks the list left-to-right. For each assistant message with tool_calls,
-    collect the ids of tool-role messages that follow (until the next
-    non-tool message). Any tool_call id not seen in that run gets a
-    synthetic tool_result appended at the end of the run.
+    We walk the message stream once, tracking the still-unfulfilled tool_use
+    ids. A tool-role message whose id matches a pending tool_use is kept
+    verbatim; one that doesn't is converted to a plain user-text message
+    (preserving the content, since dropping it would lose real output).
+    Any pending tool_use ids outstanding when we hit a non-tool message --
+    or the end of the stream -- get a synthetic tool_result. On-disk
+    transcript is never touched.
     """
     out: list[dict[str, Any]] = []
-    i = 0
-    while i < len(messages):
-        m = messages[i]
-        out.append(m)
-        if m.get("role") != "assistant" or not m.get("tool_calls"):
-            i += 1
+    # Ordered list of (tool_use_id, tool_name) still awaiting a tool_result.
+    pending: list[tuple[str, str]] = []
+
+    def _flush_pending_as_synthetic_results() -> None:
+        for tid, tname in pending:
+            out.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tid,
+                    "name": tname,
+                    "content": _ORPHAN_PLACEHOLDER,
+                    "is_error": True,
+                }
+            )
+        pending.clear()
+
+    for m in messages:
+        role = m.get("role")
+        if role == "tool":
+            tid = m.get("tool_call_id", "")
+            match_ix = next(
+                (k for k, (pid, _) in enumerate(pending) if pid == tid), None
+            )
+            if match_ix is not None:
+                out.append(m)
+                pending.pop(match_ix)
+            else:
+                # Orphan tool_result: no matching tool_use. Convert to a
+                # user message so the content isn't lost -- the model can
+                # still see what the tool returned, just without the
+                # structured pairing that the API requires.
+                content = m.get("content", "")
+                tool_name = m.get("name", "")
+                label = f"[orphan tool_result from `{tool_name}`]" if tool_name else "[orphan tool_result]"
+                out.append({"role": "user", "content": f"{label}\n{content}"})
             continue
-
-        tool_calls = m["tool_calls"] or []
-        expected: list[tuple[str, str]] = [
-            (tc["id"], tc.get("name", "")) for tc in tool_calls
-        ]
-        j = i + 1
-        seen: set[str] = set()
-        while j < len(messages) and messages[j].get("role") == "tool":
-            out.append(messages[j])
-            seen.add(messages[j].get("tool_call_id", ""))
-            j += 1
-
-        for eid, ename in expected:
-            if eid not in seen:
-                out.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": eid,
-                        "name": ename,
-                        "content": _ORPHAN_PLACEHOLDER,
-                        "is_error": True,
-                    }
-                )
-        i = j
+        # Non-tool message: close out any pending tool_uses before appending.
+        _flush_pending_as_synthetic_results()
+        out.append(m)
+        if role == "assistant":
+            for tc in (m.get("tool_calls") or []):
+                pending.append((tc["id"], tc.get("name", "")))
+    # End of stream: any remaining pending tool_uses need synthetic results.
+    _flush_pending_as_synthetic_results()
     return out
 
 
