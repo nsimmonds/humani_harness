@@ -10,7 +10,10 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-EventKind = Literal["turn", "tool_result", "edit", "compaction", "external_run", "truncated", "shell"]
+EventKind = Literal[
+    "turn", "tool_result", "edit", "compaction", "external_run",
+    "truncated", "shell", "scratchpad_summary",
+]
 
 
 # Scratchpad blocks we wrote earlier (potentially many KB) don't need to be
@@ -26,16 +29,33 @@ _SCRATCH_RE = re.compile(
 )
 
 
-def _elide_scratchpad(content: str) -> str:
-    """Replace each <scratchpad>...</scratchpad> block in `content` with a
-    one-line note that records the elided body length. An open tag with no
-    close (length-cut turn) elides to end-of-string."""
+def _elide_scratchpad(
+    content: str,
+    summaries: dict[int, dict[str, Any]] | None = None,
+) -> str:
+    """Replace each <scratchpad>...</scratchpad> block in `content`.
+
+    If `summaries` has an entry keyed by the block's 0-based index with
+    `status == "ok"`, the block becomes `[scratchpad summary: <text>]`.
+    If status is `too_complex` or `failed` -- or no summary is present --
+    we fall back to `[scratchpad elided: N chars]` so the model still sees
+    structure and knows something was there.
+
+    An open tag with no close (length-cut turn) elides to end-of-string.
+    """
+    summaries = summaries or {}
+    counter = {"i": 0}
 
     def _repl(m: re.Match[str]) -> str:
+        i = counter["i"]
+        counter["i"] += 1
         block = m.group(0)
         inner = block[len("<scratchpad>"):]
         if inner.endswith("</scratchpad>"):
             inner = inner[: -len("</scratchpad>")]
+        summ = summaries.get(i)
+        if summ and summ.get("status") == "ok":
+            return f"[scratchpad summary: {summ.get('summary', '').strip()}]"
         return f"[scratchpad elided: {len(inner)} chars]"
 
     return _SCRATCH_RE.sub(_repl, content)
@@ -154,17 +174,32 @@ class TranscriptStore:
 
         elide_scratch = _scratchpad_elision_enabled()
 
-        def _maybe_elide(msg: dict[str, Any]) -> dict[str, Any]:
+        # Index summaries by source_event_id so an assistant turn's blocks
+        # can swap in their summaries (where available) at elision time.
+        summaries_by_source: dict[str, dict[int, dict[str, Any]]] = {}
+        for ev in all_events:
+            if ev.kind != "scratchpad_summary":
+                continue
+            src = ev.payload.get("source_event_id")
+            idx = ev.payload.get("block_index")
+            if isinstance(src, str) and isinstance(idx, int):
+                summaries_by_source.setdefault(src, {})[idx] = ev.payload
+
+        def _maybe_elide(msg: dict[str, Any], *, event_id: str | None = None) -> dict[str, Any]:
             if not elide_scratch or msg.get("role") != "assistant":
                 return msg
             content = msg.get("content")
             if not isinstance(content, str) or "<scratchpad>" not in content:
                 return msg
-            msg["content"] = _elide_scratchpad(content)
+            summaries = summaries_by_source.get(event_id or "", {})
+            msg["content"] = _elide_scratchpad(content, summaries)
             return msg
 
         messages: list[dict[str, Any]] = []
         for msg in checkpoint_messages:
+            # Checkpoint messages have no originating event_id (they came from
+            # a compaction event's `messages` payload), so they can't carry
+            # a summary -- they fall through to the char-count elision.
             copied = dict(msg)
             copied.pop("opaque_reasoning", None)
             if strip_checkpoint_reasoning:
@@ -177,7 +212,7 @@ class TranscriptStore:
                 msg.pop("opaque_reasoning", None)
                 if target_provider and ev.provider and ev.provider != target_provider:
                     msg.pop("reasoning", None)
-                messages.append(_maybe_elide(msg))
+                messages.append(_maybe_elide(msg, event_id=ev.event_id))
             elif ev.kind == "shell":
                 messages.append({"role": "user", "content": render_shell_event(ev.payload)})
             elif ev.kind == "tool_result":

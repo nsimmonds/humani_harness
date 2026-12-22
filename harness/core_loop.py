@@ -6,6 +6,7 @@ from typing import Any, Callable
 from .adapters.base import ModelAdapter, OnEvent
 from .rules_loader import RulesLoader
 from .sandbox import CommandResult, CommandRunner
+from .summarize import summarize_assistant_turn
 from .ui import strip_ansi
 from .transcript import TranscriptStore
 
@@ -183,7 +184,7 @@ class HarnessLoop:
             )
             self.last_input_tokens = result.input_tokens
 
-            self.transcript.append(
+            assistant_event = self.transcript.append(
                 "turn",
                 {
                     "message": {
@@ -196,6 +197,23 @@ class HarnessLoop:
                 provider=self.adapter.provider,
                 model=self.adapter.name,
             )
+
+            # Eager scratchpad summarization: write `scratchpad_summary`
+            # events now so the NEXT active_messages() build is instant.
+            # No-op when disabled, when there's no <scratchpad>, when every
+            # block is under the skip threshold, or when every block already
+            # has a summary (idempotency on /reload and resume).
+            try:
+                summarize_assistant_turn(
+                    self.transcript,
+                    assistant_event.event_id,
+                    result.text,
+                    current_backend=self.adapter.provider,
+                    current_model=self.adapter.name,
+                )
+            except Exception:
+                # Summarization is best-effort; never let it break the loop.
+                pass
 
             if not result.tool_calls:
                 return result.text
