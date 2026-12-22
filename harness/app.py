@@ -679,8 +679,15 @@ def run_repl(
             # wrap_for_readline brackets or strips the ANSI color per the
             # live line-editor backend. See its docstring for why libedit
             # can't have both color-in-prompt and clean history recall.
+            #
+            # The blank-line spacer is printed separately (not embedded in
+            # the input() prompt) because libedit counts an embedded '\n'
+            # as a visible column, which throws its cursor math off by one
+            # and leaves a stale character glued to the prompt on up-arrow
+            # history recall.
+            print()
             line = input(
-                "\n" + wrap_for_readline(state.palette.prompt("humani> "))
+                wrap_for_readline(state.palette.prompt("humani> "))
             ).strip()
         except (EOFError, KeyboardInterrupt):
             print("\nExiting.")

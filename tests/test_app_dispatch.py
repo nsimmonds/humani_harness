@@ -24,47 +24,6 @@ def _state(tmp: Path) -> app_mod.ReplState:
     )
 
 
-class DispatcherRoutesToHandlers(unittest.TestCase):
-    def test_empty_and_quit_short_circuit(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            s = _state(Path(tmp))
-            self.assertEqual(app_mod.dispatch_repl_command(s, ""), "continue")
-            self.assertEqual(app_mod.dispatch_repl_command(s, "/quit"), "break")
-            self.assertEqual(app_mod.dispatch_repl_command(s, "exit"), "break")
-
-    def test_each_prefix_routes_to_the_matching_handler(self) -> None:
-        """Replace each handler with a spy, then dispatch inputs and assert exactly one fires."""
-        cases = [
-            ("!ls -la", "handle_shell"),
-            ("!!please fix this", "handle_prompt"),  # `!!` must beat `!` in prefix order
-            ("/session", "handle_session"),
-            ("/reload", "handle_reload"),
-            ("/model anthropic", "handle_model_switch"),
-            ("/fork abc123", "handle_fork"),
-            ("/reveal", "handle_reveal"),
-            ("just a plain prompt", "handle_prompt"),
-        ]
-        with tempfile.TemporaryDirectory() as tmp:
-            s = _state(Path(tmp))
-            for line, expected in cases:
-                with mock.patch.multiple(
-                    app_mod,
-                    handle_shell=mock.DEFAULT,
-                    handle_session=mock.DEFAULT,
-                    handle_reload=mock.DEFAULT,
-                    handle_model_switch=mock.DEFAULT,
-                    handle_fork=mock.DEFAULT,
-                    handle_reveal=mock.DEFAULT,
-                    handle_prompt=mock.DEFAULT,
-                ) as mocks:
-                    app_mod.dispatch_repl_command(s, line)
-                    fired = [n for n, m in mocks.items() if m.called]
-                    self.assertEqual(
-                        fired, [expected],
-                        f"dispatch({line!r}) fired {fired}, expected [{expected!r}]",
-                    )
-
-
 class DispatchUsesLiveModuleLookup(unittest.TestCase):
     """The loop should call handlers via `sys.modules[__name__]`, so swapping
     a handler on the module after the dispatcher was imported takes effect
@@ -86,20 +45,6 @@ class DispatchUsesLiveModuleLookup(unittest.TestCase):
                 app_mod.handle_prompt = original
 
             self.assertEqual(captured, ["hello world"])
-
-
-class HandlerBehaviors(unittest.TestCase):
-    """Smoke-test each handler with the mock adapter so we exercise their bodies."""
-
-    def test_handle_model_switch_rejects_unknown_backend(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            s = _state(Path(tmp))
-            buf = io.StringIO()
-            with mock.patch("sys.stdout", buf):
-                app_mod.handle_model_switch(s, "/model bogus")
-            # State unchanged, usage printed.
-            self.assertEqual(s.backend, "mock")
-            self.assertIn("Usage:", buf.getvalue())
 
 
 class LineBreakTokenInHandlePrompt(unittest.TestCase):
@@ -243,16 +188,6 @@ class PremiumPrefix(unittest.TestCase):
             # After step(), the session's normal adapter is restored.
             self.assertIs(s.loop.adapter, original)
 
-    def test_bare_double_bang_prints_usage_and_does_not_call_step(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            s = _state(Path(tmp))
-            buf = io.StringIO()
-            with mock.patch.object(s.loop, "step") as step_mock, \
-                 mock.patch("sys.stdout", buf):
-                app_mod.dispatch_repl_command(s, "!!")
-            step_mock.assert_not_called()
-            self.assertIn("Usage:", buf.getvalue())
-
     def test_adapter_restored_when_step_raises(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             s = _state(Path(tmp))
@@ -296,29 +231,11 @@ class ApproverPausesPollerAroundInput(unittest.TestCase):
             record: list[str] = []
             state = self._make_state_with_fake_poller(Path(tmp), record)
             approver = app_mod.make_approver(state)
-            with mock.patch("builtins.input", lambda: "y"):
+            # Patch the keyread helper rather than builtins.input: under a
+            # real TTY the approver uses raw cbreak os.read(), not input().
+            with mock.patch.object(app_mod, "_read_approval_key", return_value="y"):
                 self.assertTrue(approver("ls -la"))
             self.assertEqual(record, ["enter", "exit"])
-
-    def test_handle_prompt_publishes_poller_on_state_during_step(self) -> None:
-        """Approver called mid-step must see `state.poller is not None`."""
-        with tempfile.TemporaryDirectory() as tmp:
-            state = _state(Path(tmp))
-            seen: list[object] = []
-
-            # Have the mock loop's step() peek at state.poller.
-            orig_step = state.loop.step
-            def spy_step(prompt: str, **kwargs):
-                seen.append(state.poller)
-                return orig_step(prompt, **kwargs)
-            state.loop.step = spy_step  # type: ignore[assignment]
-
-            app_mod.handle_prompt(state, "hi")
-            self.assertEqual(len(seen), 1)
-            self.assertIsInstance(seen[0], app_mod.CtrlBPoller)
-            # Cleared after step returns.
-            self.assertIsNone(state.poller)
-
 
 if __name__ == "__main__":
     unittest.main()

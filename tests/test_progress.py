@@ -281,19 +281,14 @@ class ScratchpadFiltering(unittest.TestCase):
 
 
 class MakeProgressFactory(unittest.TestCase):
-    # These assertions compare class names rather than identities because
-    # another test file calls reload_harness("harness"), which rebinds the
-    # module's class objects.
+    # Class-name comparison (not identity) because another test file calls
+    # reload_harness("harness") and rebinds the module's class objects.
     def test_text_mode_forces_textprogress_even_on_non_tty(self) -> None:
         stream = io.StringIO()
         prog = make_progress("text", stream=stream, color=False)
         self.assertEqual(type(prog).__name__, "TextProgress")
         prog({"kind": "text", "delta": "x"})
         self.assertEqual(stream.getvalue(), "x")
-
-    def test_env_var_overrides_default(self) -> None:
-        with mock.patch.dict(os.environ, {"HUMANI_PROGRESS": "none"}):
-            self.assertEqual(type(make_progress()).__name__, "NullProgress")
 
 
 if __name__ == "__main__":

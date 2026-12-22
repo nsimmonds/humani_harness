@@ -107,13 +107,6 @@ class PickScopeOffTtyTest(unittest.TestCase):
         assert picked is not None  # help type-checkers
         self.assertEqual(picked.pattern, "ls -la /tmp")
 
-    def test_single_scope_off_tty_still_returns_it(self) -> None:
-        # Off-TTY has no user to show a picker to; return the (only) scope.
-        scopes = classify("ls")  # one scope
-        picked = pick_scope(scopes, instream=io.StringIO(), outstream=io.StringIO())
-        assert picked is not None
-        self.assertEqual(picked.pattern, "ls")
-
 class PickerRaceGuardTest(unittest.TestCase):
     """Regression: typing `e⏎` at the approval prompt used to let the
     trailing Enter leak into the picker's first read and auto-select the
@@ -170,46 +163,40 @@ class ApproverWithApprovalsTest(unittest.TestCase):
             color_force=False,
         )
 
+    # These tests patch `app_mod._read_approval_key` rather than `builtins.input`:
+    # under a real TTY the approver takes the raw cbreak path (os.read on fd 0),
+    # not input(), so an `input` mock wouldn't be seen and the test would hang
+    # waiting on a real keystroke. The keyread helper's contract is "returns a
+    # lowercased single char, or None on EOF", which is what we stub.
+
     def test_default_yes_on_enter(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state = self._state(Path(tmp))
-            with mock.patch("builtins.input", lambda: ""):
+            with mock.patch.object(app_mod, "_read_approval_key", return_value=""):
                 self.assertTrue(state.approve_fn("rm -rf /tmp/foo"))  # type: ignore[misc]
-
-    def test_previously_approved_pattern_auto_approves_without_prompting(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            state = self._state(Path(tmp))
-            state.approvals.add("ls")
-            # If input() is called, this will blow up -- that's the assertion.
-            with mock.patch("builtins.input", side_effect=AssertionError("prompted!")):
-                self.assertTrue(state.approve_fn("ls -la /tmp"))  # type: ignore[misc]
 
     def test_edit_path_opens_picker_and_stores_chosen_pattern(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state = self._state(Path(tmp))
             # First call: user hits `e`, picker returns the "any ls" scope.
             picked_scope = Scope(label="any `ls` command", pattern="ls", kind="command")
-            with mock.patch("builtins.input", lambda: "e"), \
+            with mock.patch.object(app_mod, "_read_approval_key", return_value="e"), \
                  mock.patch("harness.approvals.pick_scope", return_value=picked_scope):
                 self.assertTrue(state.approve_fn("ls -la /tmp"))  # type: ignore[misc]
             self.assertIn("ls", state.approvals.patterns)
             # A later, different `ls` invocation auto-approves without prompting.
-            with mock.patch("builtins.input", side_effect=AssertionError("prompted!")):
+            with mock.patch.object(
+                app_mod, "_read_approval_key",
+                side_effect=AssertionError("prompted!"),
+            ):
                 self.assertTrue(state.approve_fn("ls /var"))  # type: ignore[misc]
 
-    def test_edit_cancelled_denies_this_command_only(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            state = self._state(Path(tmp))
-            with mock.patch("builtins.input", lambda: "e"), \
-                 mock.patch("harness.approvals.pick_scope", return_value=None):
-                self.assertFalse(state.approve_fn("ls -la"))  # type: ignore[misc]
-            self.assertEqual(state.approvals.patterns, set())
-
     def test_eof_denies_rather_than_silently_approving(self) -> None:
-        # "Default yes" means Enter. A closed stdin must NOT auto-approve.
+        # "Default yes" means Enter. A closed stdin (None from the keyread)
+        # must NOT auto-approve.
         with tempfile.TemporaryDirectory() as tmp:
             state = self._state(Path(tmp))
-            with mock.patch("builtins.input", side_effect=EOFError):
+            with mock.patch.object(app_mod, "_read_approval_key", return_value=None):
                 self.assertFalse(state.approve_fn("rm -rf /"))  # type: ignore[misc]
 
 

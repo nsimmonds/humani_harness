@@ -1,0 +1,1 @@
+{"event_id": "6d01f297620549d1b8cd07d5628fa19b", "session_id": "bf630824c799", "kind": "turn", "timestamp": 1797894676.355619, "payload": {"message": {"role": "user", "content": "Testing the model switch after qwen"}}, "provider": null, "model": null}
