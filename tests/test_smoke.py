@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from harness.adapters.base import ToolCall, TurnResult
 from harness.adapters.mock_adapter import MockAdapter
@@ -182,6 +183,78 @@ class SmokeTest(unittest.TestCase):
             gem = GeminiAdapter(client=object())._to_gemini_contents(msgs[:4])
             self.assertEqual([c["role"] for c in gem], ["user", "model", "user"])
             self.assertEqual(len(gem[2]["parts"]), 2)
+
+
+class ScratchpadElisionOnWire(unittest.TestCase):
+    """Big <scratchpad> blocks don't need to be re-sent to the model every
+    turn -- the on-disk transcript keeps the full text for /reveal. These
+    tests pin the elision at the active_messages seam."""
+
+    def _store_with_assistant(self, path: Path, content: str) -> TranscriptStore:
+        store = TranscriptStore(path, session_id="elide")
+        store.append("turn", {"message": {"role": "user", "content": "do it"}})
+        store.append(
+            "turn",
+            {"message": {"role": "assistant", "content": content}},
+            provider="ollama", model="qwen3:8b",
+        )
+        return store
+
+    def test_assistant_scratchpad_is_replaced_with_short_note_on_wire(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            body = "x" * 5000
+            store = self._store_with_assistant(
+                Path(tmp) / "s.jsonl",
+                f"preface <scratchpad>{body}</scratchpad> after",
+            )
+            msgs = store.active_messages()
+            assistant = next(m for m in msgs if m.get("role") == "assistant")
+            self.assertNotIn("xxxxx", assistant["content"])
+            self.assertIn("[scratchpad elided: 5000 chars]", assistant["content"])
+            # Surrounding non-scratch content is preserved.
+            self.assertIn("preface", assistant["content"])
+            self.assertIn("after", assistant["content"])
+            # The on-disk event is untouched: /reveal still has the full text.
+            raw = [e for e in store.events() if e.payload.get("message", {}).get("role") == "assistant"][0]
+            self.assertIn(body, raw.payload["message"]["content"])
+
+    def test_unterminated_scratchpad_elides_to_end_of_message(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._store_with_assistant(
+                Path(tmp) / "s.jsonl",
+                "<scratchpad>length-cut half thought with no close",
+            )
+            assistant = next(
+                m for m in store.active_messages() if m.get("role") == "assistant"
+            )
+            self.assertNotIn("length-cut half", assistant["content"])
+            self.assertIn("[scratchpad elided:", assistant["content"])
+
+    def test_user_messages_with_scratchpad_text_are_not_elided(self) -> None:
+        """A user can legitimately paste or discuss `<scratchpad>` syntax.
+        Only assistant content is elided."""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TranscriptStore(Path(tmp) / "s.jsonl", session_id="user-elide")
+            store.append("turn", {"message": {
+                "role": "user",
+                "content": "please avoid writing <scratchpad>long</scratchpad> blocks",
+            }})
+            user = next(m for m in store.active_messages() if m.get("role") == "user")
+            self.assertIn("<scratchpad>long</scratchpad>", user["content"])
+
+    def test_env_var_disables_elision(self) -> None:
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._store_with_assistant(
+                Path(tmp) / "s.jsonl",
+                "pre <scratchpad>keep this</scratchpad> post",
+            )
+            with mock.patch.dict(os.environ, {"HUMANI_KEEP_SCRATCHPAD": "1"}):
+                assistant = next(
+                    m for m in store.active_messages() if m.get("role") == "assistant"
+                )
+            self.assertIn("keep this", assistant["content"])
+            self.assertNotIn("elided", assistant["content"])
 
 
 class OrphanToolUseHealing(unittest.TestCase):

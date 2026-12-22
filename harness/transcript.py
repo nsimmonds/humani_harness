@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import shutil
 import time
 import uuid
@@ -9,6 +11,39 @@ from pathlib import Path
 from typing import Any, Literal
 
 EventKind = Literal["turn", "tool_result", "edit", "compaction", "external_run", "truncated", "shell"]
+
+
+# Scratchpad blocks we wrote earlier (potentially many KB) don't need to be
+# re-sent to the model every turn -- the model emitted them as its OWN prior
+# reasoning, and AGENTS.md is explicit that scratchpads are not for future-
+# turn continuity ("If a rationale matters to future turns, write it down
+# in plain text"). We elide them on the way to the adapter while leaving
+# the on-disk transcript untouched; `/reveal` reads them from disk when the
+# user wants them back. Set HUMANI_KEEP_SCRATCHPAD=1 to disable.
+_SCRATCH_RE = re.compile(
+    r"<scratchpad>.*?(?:</scratchpad>|\Z)",
+    re.DOTALL,
+)
+
+
+def _elide_scratchpad(content: str) -> str:
+    """Replace each <scratchpad>...</scratchpad> block in `content` with a
+    one-line note that records the elided body length. An open tag with no
+    close (length-cut turn) elides to end-of-string."""
+
+    def _repl(m: re.Match[str]) -> str:
+        block = m.group(0)
+        inner = block[len("<scratchpad>"):]
+        if inner.endswith("</scratchpad>"):
+            inner = inner[: -len("</scratchpad>")]
+        return f"[scratchpad elided: {len(inner)} chars]"
+
+    return _SCRATCH_RE.sub(_repl, content)
+
+
+def _scratchpad_elision_enabled() -> bool:
+    val = os.environ.get("HUMANI_KEEP_SCRATCHPAD", "").strip().lower()
+    return val not in ("1", "true", "yes", "on")
 
 
 def render_shell_event(payload: dict[str, Any]) -> str:
@@ -117,13 +152,24 @@ class TranscriptStore:
             and checkpoint_provider != target_provider
         )
 
+        elide_scratch = _scratchpad_elision_enabled()
+
+        def _maybe_elide(msg: dict[str, Any]) -> dict[str, Any]:
+            if not elide_scratch or msg.get("role") != "assistant":
+                return msg
+            content = msg.get("content")
+            if not isinstance(content, str) or "<scratchpad>" not in content:
+                return msg
+            msg["content"] = _elide_scratchpad(content)
+            return msg
+
         messages: list[dict[str, Any]] = []
         for msg in checkpoint_messages:
             copied = dict(msg)
             copied.pop("opaque_reasoning", None)
             if strip_checkpoint_reasoning:
                 copied.pop("reasoning", None)
-            messages.append(copied)
+            messages.append(_maybe_elide(copied))
 
         for ev in all_events[start_idx:]:
             if ev.kind == "turn":
@@ -131,7 +177,7 @@ class TranscriptStore:
                 msg.pop("opaque_reasoning", None)
                 if target_provider and ev.provider and ev.provider != target_provider:
                     msg.pop("reasoning", None)
-                messages.append(msg)
+                messages.append(_maybe_elide(msg))
             elif ev.kind == "shell":
                 messages.append({"role": "user", "content": render_shell_event(ev.payload)})
             elif ev.kind == "tool_result":
