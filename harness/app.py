@@ -567,17 +567,74 @@ class CtrlBPoller:
             self._start()
 
 
+_SCRATCH_OPEN = "<scratchpad>"
+_SCRATCH_CLOSE = "</scratchpad>"
+
+
+def _extract_scratchpads(text: str) -> list[str]:
+    """Pull every `<scratchpad>...</scratchpad>` block out of `text`.
+
+    An unterminated open tag yields everything after it (the model may have
+    been length-cut before writing the close). Nested tags aren't expected
+    and aren't handled -- we take the first close after each open.
+    """
+    blocks: list[str] = []
+    i = 0
+    while True:
+        start = text.find(_SCRATCH_OPEN, i)
+        if start < 0:
+            break
+        body_start = start + len(_SCRATCH_OPEN)
+        end = text.find(_SCRATCH_CLOSE, body_start)
+        if end < 0:
+            blocks.append(text[body_start:])
+            break
+        blocks.append(text[body_start:end])
+        i = end + len(_SCRATCH_CLOSE)
+    return blocks
+
+
 def handle_reveal(state: ReplState) -> None:
-    """Toggle whether `<scratchpad>...</scratchpad>` content is streamed or
-    collapsed into a spinner. Takes effect on the next scratchpad span."""
+    """Dump the last assistant turn's scratchpad content from the transcript.
+
+    `/reveal` used to flip a flag that only affected future turns, so by the
+    time the user hit Enter the thinking they wanted to see was already gone
+    from the progress stream. Live toggling happens via Ctrl-B during a turn;
+    `/reveal` is retroactive -- shows what the model was just thinking.
+    """
     palette = state.palette
-    progress = state.progress
-    if not hasattr(progress, "reveal_scratch"):
-        print(palette.info("Scratchpad reveal is not available for this progress mode."))
+    # Find the most recent assistant turn in the transcript on disk.
+    events = state.store.events()
+    last_text: str | None = None
+    last_model: str | None = None
+    for ev in reversed(events):
+        if ev.kind != "turn":
+            continue
+        msg = ev.payload.get("message") or {}
+        if msg.get("role") != "assistant":
+            continue
+        last_text = str(msg.get("content") or "")
+        last_model = ev.model
+        break
+    if last_text is None:
+        print(palette.info("No assistant turn yet in this session."))
         return
-    progress.reveal_scratch = not progress.reveal_scratch
-    state_label = "revealed" if progress.reveal_scratch else "collapsed"
-    print(palette.ok(f"Scratchpad is now {state_label}."))
+    blocks = _extract_scratchpads(last_text)
+    if not blocks:
+        print(palette.info(
+            f"Last assistant turn ({last_model or '?'}) had no <scratchpad> content."
+        ))
+        return
+    print(palette.info(
+        f"--- scratchpad(s) from last turn ({last_model or '?'}) ---"
+    ))
+    for i, block in enumerate(blocks):
+        if len(blocks) > 1:
+            print(palette.info(f"[scratchpad {i + 1}/{len(blocks)}]"))
+        # Strip surrounding whitespace so the block sits flush; keep internal
+        # newlines. Print undecorated so it's trivially copyable.
+        print(block.strip("\n"))
+    print(palette.info("--- end scratchpad ---"))
 
 
 def _build_repl_state(

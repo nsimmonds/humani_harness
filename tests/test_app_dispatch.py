@@ -77,6 +77,80 @@ class LineBreakTokenInHandlePrompt(unittest.TestCase):
             self.assertEqual(captured, ["echo a///b"])
 
 
+class HandleRevealReadsTranscript(unittest.TestCase):
+    """/reveal is retroactive: it dumps the last assistant turn's
+    <scratchpad> content from the transcript on disk. The previous
+    "flip a flag that affects future turns" behavior was useless at the
+    moment the user would type /reveal."""
+
+    def _state_with_assistant_turn(self, tmp: Path, content: str):
+        s = _state(Path(tmp))
+        s.store.append("turn", {"message": {"role": "user", "content": "hi"}})
+        s.store.append(
+            "turn",
+            {"message": {"role": "assistant", "content": content}},
+            provider="ollama", model="qwen3:8b",
+        )
+        return s
+
+    def test_reveal_prints_last_turns_scratchpad_content(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            s = self._state_with_assistant_turn(
+                Path(tmp),
+                "preface <scratchpad>plan: first do X then Y</scratchpad> ok",
+            )
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                app_mod.handle_reveal(s)
+            out = buf.getvalue()
+            self.assertIn("plan: first do X then Y", out)
+            self.assertIn("qwen3:8b", out)
+
+    def test_reveal_handles_multiple_scratchpads_in_one_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            s = self._state_with_assistant_turn(
+                Path(tmp),
+                "<scratchpad>first</scratchpad> text <scratchpad>second</scratchpad>",
+            )
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                app_mod.handle_reveal(s)
+            out = buf.getvalue()
+            self.assertIn("first", out)
+            self.assertIn("second", out)
+            self.assertIn("1/2", out)
+            self.assertIn("2/2", out)
+
+    def test_reveal_handles_unterminated_scratchpad(self) -> None:
+        """A length-cut turn may have an open tag with no close -- we still
+        want the content."""
+        with tempfile.TemporaryDirectory() as tmp:
+            s = self._state_with_assistant_turn(
+                Path(tmp),
+                "<scratchpad>half a thought that never finished",
+            )
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                app_mod.handle_reveal(s)
+            self.assertIn("half a thought that never finished", buf.getvalue())
+
+    def test_reveal_says_so_when_no_scratchpad_in_last_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            s = self._state_with_assistant_turn(Path(tmp), "Just a plain answer.")
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                app_mod.handle_reveal(s)
+            self.assertIn("no <scratchpad>", buf.getvalue())
+
+    def test_reveal_says_so_before_any_assistant_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            s = _state(Path(tmp))
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                app_mod.handle_reveal(s)
+            self.assertIn("No assistant turn", buf.getvalue())
+
+
 class HandleModelSwitchFailure(unittest.TestCase):
     """A failed /model (e.g. missing SDK) must not leave state pointing at
     the new backend while the loop still runs the old adapter. And the
