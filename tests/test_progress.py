@@ -179,6 +179,40 @@ class ScratchpadFiltering(unittest.TestCase):
             prog(ev)
         return buf.getvalue()
 
+    def test_unclosed_scratchpad_is_revealed_at_turn_end(self) -> None:
+        """Qwen-class models sometimes open <scratchpad> and never close it.
+        When that happens the user sees nothing because collapsed mode hides
+        the content. On turn_end with an open scratchpad we reveal what we
+        buffered, so no reply is ever silently swallowed."""
+        out = self._render(
+            [
+                {"kind": "turn_start", "model": "m"},
+                {"kind": "text", "delta": "<scratchpad>here is what qwen said"},
+                {"kind": "text", "delta": " but never closed the tag."},
+                {"kind": "turn_end", "stop_reason": "length",
+                 "input_tokens": 0, "output_tokens": 0},
+            ]
+        )
+        self.assertIn("here is what qwen said", out)
+        self.assertIn("never closed the tag", out)
+        self.assertIn("did not close", out)
+
+    def test_closed_scratchpad_discards_the_fallback_buffer(self) -> None:
+        """If the scratchpad closes normally the buffered reveal must not
+        fire (we'd double-show the content). Buffer resets on close."""
+        out = self._render(
+            [
+                {"kind": "turn_start", "model": "m"},
+                {"kind": "text", "delta": "pre <scratchpad>hidden</scratchpad> post"},
+                {"kind": "turn_end", "stop_reason": "end_turn",
+                 "input_tokens": 0, "output_tokens": 0},
+            ]
+        )
+        self.assertNotIn("did not close", out)
+        self.assertNotIn("hidden", out)
+        self.assertIn("pre", out)
+        self.assertIn("post", out)
+
     def test_scratchpad_collapsed_hides_content(self) -> None:
         out = self._render(
             [

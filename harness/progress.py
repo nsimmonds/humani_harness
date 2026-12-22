@@ -86,6 +86,13 @@ class TextProgress:
         self._in_scratch = False
         self._spinner_idx = 0
         self._spinner_active = False  # a spinner line is currently displayed
+        # Buffer scratchpad content while collapsed so we can reveal it if
+        # the model never emits a close tag (common with some open-weight
+        # models that wrap entire replies in <scratchpad>). Capped so a
+        # pathological run doesn't hold megabytes.
+        self._scratch_buf: list[str] = []
+        self._scratch_buf_len = 0
+        self._SCRATCH_BUF_MAX = 64_000
 
     # ---- Reveal toggle --------------------------------------------------
 
@@ -155,6 +162,8 @@ class TextProgress:
         self._scratch_leftover = ""
         self._in_scratch = False
         self._spinner_active = False
+        self._scratch_buf.clear()
+        self._scratch_buf_len = 0
 
     def _on_text(self, event: dict[str, Any]) -> None:
         if not self.show_text:
@@ -237,6 +246,9 @@ class TextProgress:
             self._write("\n")
             self._in_thinking = False
         self._in_scratch = False
+        # Close tag seen — discard the fallback buffer.
+        self._scratch_buf.clear()
+        self._scratch_buf_len = 0
 
     def _emit_scratch_content(self, text: str) -> None:
         """Called with a chunk of scratchpad body (between open/close tags)."""
@@ -257,7 +269,15 @@ class TextProgress:
                     self._write("\n")
                     self._in_thinking = False
         else:
-            # Collapsed mode: advance the spinner once per chunk.
+            # Collapsed mode: advance the spinner AND buffer the content.
+            # The buffer is the fallback for "model never closes the tag" --
+            # on turn_end we reveal what we would have otherwise hidden,
+            # so the user is never left staring at a spinner with no output.
+            if self._scratch_buf_len < self._SCRATCH_BUF_MAX:
+                room = self._SCRATCH_BUF_MAX - self._scratch_buf_len
+                chunk = text if len(text) <= room else text[:room]
+                self._scratch_buf.append(chunk)
+                self._scratch_buf_len += len(chunk)
             self._draw_spinner()
 
     def _draw_spinner(self) -> None:
@@ -320,6 +340,29 @@ class TextProgress:
         self._maybe_print_tool(tid, force=True)
 
     def _on_turn_end(self, event: dict[str, Any]) -> None:
+        # If the model opened <scratchpad> and never closed it, reveal what
+        # we would have otherwise hidden. Common with Qwen-class models that
+        # wrap entire replies in <scratchpad>; without this the user sees a
+        # spinner and nothing else.
+        if self._in_scratch and self._scratch_buf:
+            if self._spinner_active:
+                self._clear_spinner_line()
+            self._write(self._dim(
+                "(scratchpad did not close; revealing buffered content)\n"
+            ))
+            buffered = "".join(self._scratch_buf)
+            # Strip the trailing partial close-tag suffix we were holding,
+            # so the reveal doesn't show "</scratch" to the user.
+            trailing = self._scratch_leftover
+            if trailing and buffered.endswith(trailing):
+                buffered = buffered[: -len(trailing)]
+            self._write(self._dim(buffered))
+            if not buffered.endswith("\n"):
+                self._write("\n")
+            self._scratch_buf.clear()
+            self._scratch_buf_len = 0
+            self._in_scratch = False
+            self._scratch_leftover = ""
         self._close_inline_streams()
         stop = event.get("stop_reason") or ""
         tokens_in = event.get("input_tokens") or 0
