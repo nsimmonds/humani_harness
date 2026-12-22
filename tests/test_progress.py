@@ -179,6 +179,30 @@ class ScratchpadFiltering(unittest.TestCase):
             prog(ev)
         return buf.getvalue()
 
+    def test_toggle_reveal_mid_scratchpad_flushes_prior_thinking(self) -> None:
+        """Flipping /reveal on mid-scratchpad must show what was buffered
+        while collapsed, not just subsequent stream."""
+        buf = io.StringIO()
+        prog = TextProgress(stream=buf, color=False)
+        prog({"kind": "turn_start", "model": "m"})
+        prog({"kind": "text", "delta": "<scratchpad>first chunk of thinking\n"})
+        prog({"kind": "text", "delta": "and a second line "})
+        # User hits /reveal here.
+        prog.toggle_reveal_scratch()
+        prog({"kind": "text", "delta": "then more streams in"})
+        prog({"kind": "text", "delta": "</scratchpad> ok"})
+        prog({"kind": "turn_end", "stop_reason": "end_turn",
+              "input_tokens": 0, "output_tokens": 0})
+        out = buf.getvalue()
+        # Everything from before AND after the toggle must be present.
+        self.assertIn("first chunk of thinking", out)
+        self.assertIn("and a second line", out)
+        self.assertIn("then more streams in", out)
+        # And the post-close text continues as normal output.
+        self.assertIn("ok", out)
+        # No "did not close" line -- the scratchpad closed cleanly.
+        self.assertNotIn("did not close", out)
+
     def test_unclosed_scratchpad_is_revealed_at_turn_end(self) -> None:
         """Qwen-class models sometimes open <scratchpad> and never close it.
         When that happens the user sees nothing because collapsed mode hides

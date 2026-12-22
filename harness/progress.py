@@ -97,9 +97,28 @@ class TextProgress:
     # ---- Reveal toggle --------------------------------------------------
 
     def toggle_reveal_scratch(self) -> None:
-        """Flip the reveal flag. Caller is responsible for displaying any
-        acknowledgment to the user; this method only mutates state."""
-        self.reveal_scratch = not self.reveal_scratch
+        """Flip the reveal flag. If we're flipping ON mid-scratchpad, flush
+        whatever has been buffered while collapsed so the user sees the
+        prior thinking too, not just subsequent stream. Buffer clears after
+        the flush -- content already shown shouldn't repeat on another toggle.
+
+        Caller is responsible for displaying a human-visible ack; this
+        method handles the content reveal itself.
+        """
+        going_on = not self.reveal_scratch
+        self.reveal_scratch = going_on
+        if going_on and self._in_scratch and self._scratch_buf:
+            if self._spinner_active:
+                self._clear_spinner_line()
+            buffered = "".join(self._scratch_buf)
+            # Strip any partial close-tag suffix we were holding for the
+            # next delta (so "</scratch" doesn't surface mid-reveal).
+            trailing = self._scratch_leftover
+            if trailing and buffered.endswith(trailing):
+                buffered = buffered[: -len(trailing)]
+            self._stream_dimmed_scratch(buffered)
+            self._scratch_buf.clear()
+            self._scratch_buf_len = 0
 
     def announce(self, message: str) -> None:
         """Safely write a mid-stream status line to the progress stream.
@@ -250,24 +269,30 @@ class TextProgress:
         self._scratch_buf.clear()
         self._scratch_buf_len = 0
 
+    def _stream_dimmed_scratch(self, text: str) -> None:
+        """Emit scratchpad text dimmed, line-by-line, prefixed with `· ` per
+        line. Shared by live reveal-mode streaming, the toggle-on flush, and
+        the turn_end unclosed-tag reveal, so they render consistently."""
+        if not text:
+            return
+        if self._spinner_active:
+            self._clear_spinner_line()
+        for line in text.splitlines(keepends=True):
+            if not self._in_thinking:
+                self._write(self._dim("· "))
+                self._in_thinking = True
+            trimmed = line if len(line) <= self._MAX_THINKING_LINE else line[: self._MAX_THINKING_LINE] + "…\n"
+            self._write(self._dim(trimmed.rstrip("\n")))
+            if trimmed.endswith("\n"):
+                self._write("\n")
+                self._in_thinking = False
+
     def _emit_scratch_content(self, text: str) -> None:
         """Called with a chunk of scratchpad body (between open/close tags)."""
         if not text:
             return
         if self.reveal_scratch:
-            # Clear any spinner leftover from before the toggle.
-            if self._spinner_active:
-                self._clear_spinner_line()
-            # Stream the content dimmed, like a thinking event.
-            for line in text.splitlines(keepends=True):
-                if not self._in_thinking:
-                    self._write(self._dim("· "))
-                    self._in_thinking = True
-                trimmed = line if len(line) <= self._MAX_THINKING_LINE else line[: self._MAX_THINKING_LINE] + "…\n"
-                self._write(self._dim(trimmed.rstrip("\n")))
-                if trimmed.endswith("\n"):
-                    self._write("\n")
-                    self._in_thinking = False
+            self._stream_dimmed_scratch(text)
         else:
             # Collapsed mode: advance the spinner AND buffer the content.
             # The buffer is the fallback for "model never closes the tag" --
@@ -351,14 +376,10 @@ class TextProgress:
                 "(scratchpad did not close; revealing buffered content)\n"
             ))
             buffered = "".join(self._scratch_buf)
-            # Strip the trailing partial close-tag suffix we were holding,
-            # so the reveal doesn't show "</scratch" to the user.
             trailing = self._scratch_leftover
             if trailing and buffered.endswith(trailing):
                 buffered = buffered[: -len(trailing)]
-            self._write(self._dim(buffered))
-            if not buffered.endswith("\n"):
-                self._write("\n")
+            self._stream_dimmed_scratch(buffered)
             self._scratch_buf.clear()
             self._scratch_buf_len = 0
             self._in_scratch = False
