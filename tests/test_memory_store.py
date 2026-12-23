@@ -73,6 +73,60 @@ class SoftDeleteGateTest(unittest.TestCase):
             self.assertEqual([x.id for x in s.recall(["topic"])], [m.id])
 
 
+class EditTest(unittest.TestCase):
+    """edit() has three failure modes and one happy path. Cover each."""
+
+    def test_happy_path_replaces_body_and_hints(self) -> None:
+        with _TempStore() as s:
+            m = s.remember("original", ["a", "b"])
+            updated = s.edit(m.id, body="revised", hints=["c"])
+            assert updated is not None
+            self.assertEqual(updated.body, "revised")
+            self.assertEqual(updated.hints, ("c",))
+
+    def test_missing_or_deleted_id_returns_none(self) -> None:
+        with _TempStore() as s:
+            self.assertIsNone(s.edit(9999, body="x"))
+            m = s.remember("live one", [])
+            s.delete(m.id)
+            self.assertIsNone(s.edit(m.id, body="x"))
+
+    def test_empty_body_is_rejected(self) -> None:
+        with _TempStore() as s:
+            m = s.remember("keep", [])
+            with self.assertRaises(ValueError):
+                s.edit(m.id, body="   ")
+
+
+class SizeCapTest(unittest.TestCase):
+    """Size caps protect baseline token usage; every load re-sends every body."""
+
+    def test_body_over_cap_is_rejected_on_remember_and_edit(self) -> None:
+        from harness.memory_store import MAX_BODY_CHARS
+        with _TempStore() as s:
+            big = "x" * (MAX_BODY_CHARS + 1)
+            with self.assertRaises(ValueError):
+                s.remember(big, [])
+            small = s.remember("small", [])
+            with self.assertRaises(ValueError):
+                s.edit(small.id, body=big)
+
+    def test_aggregate_cap_counts_only_live_bodies(self) -> None:
+        # Fill most of the budget, then verify a delete frees space for the
+        # next write (soft-deleted rows mustn't count toward the cap).
+        from harness.memory_store import MAX_TOTAL_LIVE_CHARS, MAX_BODY_CHARS
+        with _TempStore() as s:
+            per = MAX_BODY_CHARS
+            count = MAX_TOTAL_LIVE_CHARS // per
+            ids = [s.remember("x" * per, [f"t{i}"]).id for i in range(count)]
+            # One more "x" * per would push us over -- reject.
+            with self.assertRaises(ValueError):
+                s.remember("x" * per, ["extra"])
+            # Delete one; the cap frees up the body's chars.
+            s.delete(ids[0])
+            s.remember("x" * per, ["now-fits"])  # does not raise
+
+
 class RecallTest(unittest.TestCase):
     def test_matches_any_hint_and_bumps_usage_only_for_matches(self) -> None:
         # Hits the OR semantics across hints, and the subtle invariant

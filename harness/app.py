@@ -68,7 +68,12 @@ def _premium_target(current_backend: str) -> tuple[str, str]:
 
 
 SESSIONS_DIR = Path(".harness_sessions")
-MEMORY_PATH = Path(".harness_memory.sqlite3")
+# Memory store path: default to the module's `~/.humani/memory.db` so
+# memories survive across repos and across sessions. HUMANI_MEMORY_PATH
+# in the environment is honored by MemoryStore itself; passing None here
+# lets _resolve_path do its job. If you want per-repo scope, set
+# HUMANI_MEMORY_PATH=.harness_memory.sqlite3 (or similar) in your shell.
+MEMORY_PATH: Path | None = None
 
 
 # ---- Session paths --------------------------------------------------------
@@ -695,7 +700,7 @@ def _build_repl_state(
     approve_fn: Callable[[str], bool] | None = None
     # Memory store lives at the repo root so it survives /reload and /model,
     # and so sessions in the same workspace share one pool of user facts.
-    memory_store = MemoryStore(repo / MEMORY_PATH)
+    memory_store = MemoryStore(MEMORY_PATH)
     loop = HarnessLoop(
         repo_root=repo,
         adapter=reloader.make_adapter(backend, model),
@@ -842,7 +847,7 @@ def run_oneshot(
         rules_loader=RulesLoader(repo),
         runner=CommandRunner(repo),
         on_event=progress,
-        memory_store=MemoryStore(repo / MEMORY_PATH),
+        memory_store=MemoryStore(MEMORY_PATH),
     )
     print(loop.step(prompt))
 

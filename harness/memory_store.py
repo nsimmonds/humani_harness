@@ -30,6 +30,14 @@ from typing import Iterable
 
 DEFAULT_PATH = Path.home() / ".humani" / "memory.db"
 
+# Size caps protect baseline token usage: every memory_load event reloads
+# every live body into context, so a model that remembers a whole file
+# would permanently inflate the prompt. These are per-row and aggregate
+# gates in the store itself -- tool-side rejections surface a clean error
+# to the model.
+MAX_BODY_CHARS = 1024
+MAX_TOTAL_LIVE_CHARS = 50_000
+
 
 @dataclass(frozen=True)
 class Memory:
@@ -111,9 +119,23 @@ class MemoryStore:
         now: float | None = None,
     ) -> Memory:
         """Insert a new memory. Hints are normalized (stripped, lowercased,
-        deduplicated); empty strings dropped. Body is stored verbatim."""
+        deduplicated); empty strings dropped. Body is stored verbatim up to
+        MAX_BODY_CHARS; aggregate live bodies capped at MAX_TOTAL_LIVE_CHARS."""
         if not isinstance(body, str) or not body.strip():
             raise ValueError("memory body must be non-empty string")
+        stripped_body = body.strip()
+        if len(stripped_body) > MAX_BODY_CHARS:
+            raise ValueError(
+                f"memory body is {len(stripped_body)} chars; cap is "
+                f"{MAX_BODY_CHARS}. Shorten or split into multiple memories."
+            )
+        current_total = self._total_live_body_chars()
+        if current_total + len(stripped_body) > MAX_TOTAL_LIVE_CHARS:
+            raise ValueError(
+                f"saving would exceed the aggregate live-memory cap "
+                f"({MAX_TOTAL_LIVE_CHARS} chars; currently {current_total}). "
+                "Delete or edit older memories first."
+            )
         ts = now if now is not None else time.time()
         norm_hints = _normalize_hints(hints)
         cur = self._conn.cursor()
@@ -122,7 +144,7 @@ class MemoryStore:
             cur.execute(
                 "INSERT INTO memories (body, created_at, source_event_id, "
                 "source_provider, source_model) VALUES (?, ?, ?, ?, ?)",
-                (body.strip(), ts, source_event_id, source_provider, source_model),
+                (stripped_body, ts, source_event_id, source_provider, source_model),
             )
             mem_id = cur.lastrowid
             if mem_id is None:
@@ -171,11 +193,27 @@ class MemoryStore:
         cur.execute("BEGIN")
         try:
             if body is not None:
-                if not body.strip():
+                stripped = body.strip()
+                if not stripped:
                     raise ValueError("memory body must be non-empty")
+                if len(stripped) > MAX_BODY_CHARS:
+                    raise ValueError(
+                        f"memory body is {len(stripped)} chars; cap is "
+                        f"{MAX_BODY_CHARS}."
+                    )
+                # Aggregate cap also applies on edit: compute the total
+                # as it would be *after* this update (drop the old body's
+                # size, add the new body's size).
+                current = self.get(memory_id)
+                delta = len(stripped) - (len(current.body) if current else 0)
+                if self._total_live_body_chars() + delta > MAX_TOTAL_LIVE_CHARS:
+                    raise ValueError(
+                        f"edit would exceed the aggregate live-memory cap "
+                        f"({MAX_TOTAL_LIVE_CHARS} chars)."
+                    )
                 cur.execute(
                     "UPDATE memories SET body = ? WHERE id = ?",
-                    (body.strip(), memory_id),
+                    (stripped, memory_id),
                 )
             if hints is not None:
                 cur.execute(
@@ -267,6 +305,14 @@ class MemoryStore:
             f"ORDER BY h.hint ASC"
         )
         return [r["hint"] for r in cur.fetchall()]
+
+    def _total_live_body_chars(self) -> int:
+        cur = self._conn.cursor()
+        cur.execute(
+            f"SELECT COALESCE(SUM(LENGTH(body)), 0) AS total FROM memories m "
+            f"WHERE {self._LIVE_PREDICATE}"
+        )
+        return int(cur.fetchone()["total"])
 
     def list_including_deleted(self) -> list[Memory]:
         """Escape hatch for `/memory` admin commands. Never used by the

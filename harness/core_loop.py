@@ -253,7 +253,13 @@ class HarnessLoop:
             model=self.adapter.name,
         )
 
-    def _dispatch_tool(self, name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
+    def _dispatch_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        source_event_id: str | None = None,
+    ) -> tuple[str, bool]:
         edit_name = self.adapter.edit_tool_spec()["name"]
 
         if name == edit_name:
@@ -300,34 +306,63 @@ class HarnessLoop:
 
         if name == "remember" and self.memory_store is not None:
             body = str(arguments.get("body") or "").strip()
-            raw_hints = arguments.get("hints") or []
-            hints = [str(h) for h in raw_hints if isinstance(h, (str, int, float))]
+            raw_hints = arguments.get("hints")
+            if raw_hints is None:
+                hints: list[str] = []
+            elif not isinstance(raw_hints, list):
+                # Some open-weight models emit a bare string like
+                # `"hints": "python"`. Iterating that would yield per-char
+                # hints silently -- be explicit about rejecting instead.
+                return (
+                    "remember: `hints` must be a list of strings "
+                    f"(got {type(raw_hints).__name__})",
+                    True,
+                )
+            else:
+                hints = [str(h) for h in raw_hints if isinstance(h, (str, int, float))]
             if not body:
                 return "remember: body is required and must be non-empty", True
             if self.approve_memory_write and not self.approve_memory_write(body, hints):
                 return "remember: rejected by user", True
-            mem = self.memory_store.remember(
-                body,
-                hints,
-                source_provider=self.adapter.provider,
-                source_model=self.adapter.name,
-            )
-            # Log the write for audit; source_event_id links to the
-            # assistant turn that issued the tool call. That event id is
-            # not reachable from inside _dispatch_tool (the turn was
-            # appended by step() before dispatch), so we omit it here.
-            # The tool_result event already carries provider/model stamps.
+            try:
+                mem = self.memory_store.remember(
+                    body,
+                    hints,
+                    source_event_id=source_event_id,
+                    source_provider=self.adapter.provider,
+                    source_model=self.adapter.name,
+                )
+            except ValueError as exc:
+                return f"remember: {exc}", True
+            # Log the write for audit. source_event_id ties the memory back
+            # to the specific assistant turn that issued the tool call, so
+            # /reveal-style audit can connect a stored fact to the model's
+            # reasoning at the time.
             self.transcript.append(
                 "memory_write",
-                {"memory_id": mem.id, "body": mem.body, "hints": list(mem.hints)},
+                {
+                    "memory_id": mem.id,
+                    "body": mem.body,
+                    "hints": list(mem.hints),
+                    "source_event_id": source_event_id,
+                },
                 provider=self.adapter.provider,
                 model=self.adapter.name,
             )
             return f"Saved memory #{mem.id} with hints {list(mem.hints)}.", False
 
         if name == "recall" and self.memory_store is not None:
-            raw_hints = arguments.get("hints") or []
-            hints = [str(h) for h in raw_hints if isinstance(h, (str, int, float))]
+            raw_hints = arguments.get("hints")
+            if raw_hints is None:
+                hints = []
+            elif not isinstance(raw_hints, list):
+                return (
+                    "recall: `hints` must be a list of strings "
+                    f"(got {type(raw_hints).__name__})",
+                    True,
+                )
+            else:
+                hints = [str(h) for h in raw_hints if isinstance(h, (str, int, float))]
             if not hints:
                 return "recall: hints list is required and must be non-empty", True
             mems = self.memory_store.recall(hints)
@@ -429,7 +464,10 @@ class HarnessLoop:
                 # so a user Ctrl-C mid-dispatch still leaves a well-formed
                 # transcript before propagating.
                 try:
-                    output, is_error = self._dispatch_tool(tc.name, tc.arguments)
+                    output, is_error = self._dispatch_tool(
+                        tc.name, tc.arguments,
+                        source_event_id=assistant_event.event_id,
+                    )
                 except KeyboardInterrupt:
                     self._append_tool_result(
                         tc.id, tc.name, "[interrupted by user]", True
