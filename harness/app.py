@@ -923,3 +923,14 @@ def run(args: argparse.Namespace) -> None:
         model,
         color_force=color_force,
     )
+
+
+def _console_main() -> None:
+    """Zero-arg entry point for the `humani` console script.
+
+    Keeps the argparse construction + dispatch together, mirroring what
+    `cli.py` does, but callable without writing `python -m` or pointing at
+    a file. Logic still lives in `run()` / `build_argparser()` so edits
+    are picked up by `/reload`.
+    """
+    run(build_argparser().parse_args())

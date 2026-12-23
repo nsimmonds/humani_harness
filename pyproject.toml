@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "humani-harness"
+version = "0.0.1"
+description = "humani_harness: model-agnostic, single-engineer coding harness"
+requires-python = ">=3.11"
+# Runtime deps intentionally empty: the core loop uses only the stdlib.
+# Provider SDKs (anthropic, google-generativeai, openai, ollama) are optional
+# imports; install them yourself as you turn each backend on. The harness
+# prints a pip hint on import failure.
+dependencies = []
+
+[project.scripts]
+humani = "harness.app:_console_main"
+
+[tool.setuptools]
+# cli.py is the historical shim; harness/ is the real package. We only need
+# to package `harness` (the `humani` entry point calls into it directly).
+packages = ["harness", "harness.adapters"]

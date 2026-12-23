@@ -4,9 +4,21 @@ A domain-neutral, model-agnostic coding agent harness in Python with the Anthrop
 
 ## Quick start
 
+Use a virtualenv. The install path below registers a `humani` console
+script via `pyproject.toml`'s `[project.scripts]`; that script is a shim
+pointing at whichever Python installed it. If you install into the system
+Python, the shim lives in a system `bin/` and breaks the moment macOS
+updates Python or Homebrew moves it. A per-repo venv keeps the shim
+stable and keeps optional SDKs out of your global site-packages.
+
 ```bash
+# One-time setup
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e .                    # installs the `humani` console script
+
 # Run tests (zero API spend)
-python3 -m unittest discover -s tests -v
+python -m unittest discover -s tests -v
 
 # Install the Anthropic SDK for the default backend
 pip install anthropic
@@ -15,6 +27,10 @@ export ANTHROPIC_API_KEY="your-key-here"
 # Optional: Gemini backend (--backend gemini or /model gemini)
 pip install google-genai
 export GEMINI_API_KEY="your-key-here"
+
+# Optional: OpenAI backend (--backend openai or /model openai)
+pip install openai
+export OPENAI_API_KEY="your-key-here"
 
 # Optional: Ollama backend for local open-weight models
 # (--backend ollama or /model ollama). No pip install, no API key -- the
@@ -25,8 +41,27 @@ export GEMINI_API_KEY="your-key-here"
 # OLLAMA_TOKEN to have the adapter send `Authorization: Bearer <token>`.
 
 # Start interactive mode (defaults to anthropic:claude-opus-4-7)
-python3 cli.py
+humani
 ```
+
+### Running `humani` outside the venv
+
+Activating the venv every time is fine, but if you want `humani` to work
+from any directory without `source .venv/bin/activate`, symlink the
+console script into a directory already on your `PATH`:
+
+```bash
+ln -s "$PWD/.venv/bin/humani" ~/.local/bin/humani     # or /usr/local/bin
+```
+
+The symlink points into the venv, so the shim keeps using the venv's
+Python and site-packages. If you ever delete or rebuild `.venv`, re-run
+`pip install -e .` inside it; the symlink itself stays valid as long as
+`.venv/bin/humani` exists.
+
+`humani` reads `--repo` as the workspace root (default: current
+directory), so run it from the project you want to work on, not from the
+humani_harness checkout.
 
 ## Interactive REPL commands
 
@@ -45,17 +80,21 @@ To pick up a previous session after restarting, use `--resume` (most recent file
 
 ```bash
 # Default Anthropic API run (claude-opus-4-7)
-python3 cli.py --repo . "summarize this repo"
+humani --repo . "summarize this repo"
 
 # Gemini API run
-python3 cli.py --backend gemini --repo . "summarize this repo"
+humani --backend gemini --repo . "summarize this repo"
 
 # External oracle run using unmodified local claude CLI
-python3 cli.py --backend claude-cli --repo . --constraints evals/constraints_v1.md "your task"
+humani --backend claude-cli --repo . --constraints evals/constraints_v1.md "your task"
 
 # Anthropic API run with a specific model
-python3 cli.py --model claude-sonnet-4-5 --repo . "your task"
+humani --model claude-sonnet-4-5 --repo . "your task"
 ```
+
+`cli.py` at the repo root is the historical entry-point shim and still
+works (`python cli.py ...`); the installed `humani` command is the
+preferred way now.
 
 ## Live progress feedback
 
