@@ -13,6 +13,7 @@ from typing import Any, Literal
 EventKind = Literal[
     "turn", "tool_result", "edit", "compaction", "external_run",
     "truncated", "shell", "scratchpad_summary",
+    "memory_load", "memory_write",
 ]
 
 
@@ -64,6 +65,51 @@ def _elide_scratchpad(
 def _scratchpad_elision_enabled() -> bool:
     val = os.environ.get("HUMANI_KEEP_SCRATCHPAD", "").strip().lower()
     return val not in ("1", "true", "yes", "on")
+
+
+_MEMORY_LOAD_MARKER = "[memory load — "
+
+
+def is_memory_load_message(msg: dict[str, Any]) -> bool:
+    """Was this message synthesized from a memory_load event?
+
+    Used by core_loop to strip stale memory_load messages before handing
+    them to `adapter.compact()` -- compaction is immediately followed by
+    a fresh memory_load, and carrying the pre-compaction version into
+    the checkpoint would leave two in context.
+
+    Detection by rendered-content prefix is deliberate: keeps the wire
+    shape of messages a plain dict (no sidecar metadata adapters would
+    need to filter out), at the cost of coupling to the render format.
+    If render_memory_load_event changes its marker, this must change too.
+    """
+    if msg.get("role") != "user":
+        return False
+    content = msg.get("content", "")
+    return isinstance(content, str) and content.startswith(_MEMORY_LOAD_MARKER)
+
+
+def render_memory_load_event(payload: dict[str, Any]) -> str:
+    """How a memory_load event is shown to the model on its next turn.
+
+    Rendered as a plain user-role message so it ages out of context
+    naturally alongside normal messages. Includes id + hints + body for
+    every memory in the load so the model can reference specific ids
+    later (e.g. "memory #3 says X, let me update it").
+    """
+    reason = payload.get("reason", "")
+    memories = payload.get("memories") or []
+    header = f"{_MEMORY_LOAD_MARKER}{reason}]"
+    if not memories:
+        return f"{header}\n(no saved memories)"
+    lines = [header]
+    for m in memories:
+        mid = m.get("id", "?")
+        body = m.get("body", "")
+        hints = m.get("hints") or []
+        hint_str = f" [{', '.join(hints)}]" if hints else ""
+        lines.append(f"#{mid}{hint_str} {body}")
+    return "\n".join(lines)
 
 
 def render_shell_event(payload: dict[str, Any]) -> str:
@@ -215,6 +261,13 @@ class TranscriptStore:
                 messages.append(_maybe_elide(msg, event_id=ev.event_id))
             elif ev.kind == "shell":
                 messages.append({"role": "user", "content": render_shell_event(ev.payload)})
+            elif ev.kind == "memory_load":
+                # Rendered as a user-role message so normal context aging
+                # applies. The system prompt carries only the hint menu;
+                # full bodies live here and fall out of attention over time.
+                messages.append(
+                    {"role": "user", "content": render_memory_load_event(ev.payload)}
+                )
             elif ev.kind == "tool_result":
                 messages.append(
                     {

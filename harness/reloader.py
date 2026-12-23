@@ -28,6 +28,7 @@ def reload_harness(package_prefix: str = "harness") -> list[str]:
 _PIP_PACKAGE = {
     "gemini": "google-genai",
     "anthropic": "anthropic",
+    "openai": "openai",
 }
 
 
@@ -52,6 +53,10 @@ def make_adapter(backend: str, model: str) -> Any:
             from harness.adapters.ollama_adapter import OllamaAdapter
 
             return OllamaAdapter(model=model)
+        if backend == "openai":
+            from harness.adapters.openai_adapter import OpenAIAdapter
+
+            return OpenAIAdapter(model=model)
         from harness.adapters.mock_adapter import MockAdapter
 
         return MockAdapter([], name=model)
@@ -72,11 +77,17 @@ def rebuild_loop(
     model: str,
     *,
     approve_command: Any = None,
+    approve_memory_write: Any = None,
+    memory_store: Any = None,
     reload: bool = True,
 ) -> Any:
     """Re-instantiate HarnessLoop from current modules, preserving session & history.
 
     Pass reload=False if the caller already ran reload_harness().
+    `memory_store` is threaded through verbatim: callers that want memory
+    tools available after /reload must pass the live store (sqlite handles
+    don't survive module reload without being reopened, and we'd rather
+    the caller own that decision than silently open a second file).
     """
     if reload:
         reload_harness("harness")
@@ -94,4 +105,6 @@ def rebuild_loop(
         rules_loader=RulesLoader(repo_root),
         runner=CommandRunner(repo_root),
         approve_command=approve_command,
+        approve_memory_write=approve_memory_write,
+        memory_store=memory_store,
     )

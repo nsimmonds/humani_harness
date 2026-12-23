@@ -4,11 +4,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .adapters.base import ModelAdapter, OnEvent
+from .memory_store import Memory, MemoryStore
 from .rules_loader import RulesLoader
 from .sandbox import CommandResult, CommandRunner
 from .summarize import summarize_assistant_turn
 from .ui import strip_ansi
-from .transcript import TranscriptStore
+from .transcript import TranscriptStore, is_memory_load_message
 
 
 class HarnessLoop:
@@ -21,8 +22,10 @@ class HarnessLoop:
         runner: CommandRunner,
         *,
         approve_command: Callable[[str], bool] | None = None,
+        approve_memory_write: Callable[[str, list[str]], bool] | None = None,
         max_read_chars: int = 32_000,
         on_event: OnEvent | None = None,
+        memory_store: MemoryStore | None = None,
     ) -> None:
         self.repo_root = repo_root.resolve()
         self.adapter = adapter
@@ -30,16 +33,102 @@ class HarnessLoop:
         self.rules_loader = rules_loader
         self.runner = runner
         self.approve_command = approve_command
+        self.approve_memory_write = approve_memory_write
         self.max_read_chars = max_read_chars
         self.on_event = on_event
+        # Pass memory_store=None in tests that don't care about memory;
+        # None disables all memory behavior (no hints block, no load events,
+        # recall/remember tools unavailable). Production always wires it.
+        self.memory_store = memory_store
         self.touched_paths: list[Path] = []
         self.last_input_tokens: int = 0
+        # Marker: have we emitted a startup memory_load yet? `step()` checks
+        # this on first call. We don't do it in __init__ because the
+        # transcript may already carry a prior-session load if we're
+        # resuming -- which we detect by scanning events.
+        self._startup_load_done: bool = self._prior_memory_load_exists()
 
     def switch_adapter(self, new_adapter: ModelAdapter) -> None:
         self.adapter = new_adapter
 
+    # ---- memory helpers ---------------------------------------------------
+    #
+    # Memory bodies are injected into context ONLY on these three occasions:
+    #   1. Startup (first step() after construction, if no prior load exists
+    #      in the resumed transcript).
+    #   2. Right after a compaction event is written -- the compacted
+    #      checkpoint has dropped the old memory_load message, so we
+    #      replace it with a fresh one so bodies are in recent context
+    #      when the window reopens.
+    #   3. On explicit recall() tool calls (handled in _dispatch_tool).
+    #
+    # The system prompt carries the hint menu (small, always-on) so recall
+    # is a live option at any depth; it carries no bodies.
+
+    def _prior_memory_load_exists(self) -> bool:
+        """True if the transcript already contains a memory_load event.
+
+        Used on construction to avoid double-loading when resuming a session.
+        """
+        try:
+            return any(ev.kind == "memory_load" for ev in self.transcript.events())
+        except Exception:
+            return False
+
+    def _emit_memory_load(self, reason: str) -> None:
+        """Snapshot every live memory into a memory_load transcript event.
+
+        No-op if the store is not wired or is empty. Provider/model carry
+        the current adapter's stamp -- the load happened on behalf of
+        that model's turn, which matters if we later analyze which
+        model's workflows trigger which loads.
+        """
+        if self.memory_store is None:
+            return
+        mems = self.memory_store.all()
+        if not mems:
+            # Skip events for an empty store: zero-information noise in the
+            # transcript and in the model's context. If the user adds a
+            # memory mid-session, the next compaction (or /memory command)
+            # will trigger a non-empty load.
+            return
+        self.transcript.append(
+            "memory_load",
+            {
+                "reason": reason,
+                "memories": [self._memory_to_payload(m) for m in mems],
+            },
+            provider=self.adapter.provider,
+            model=self.adapter.name,
+        )
+
+    @staticmethod
+    def _memory_to_payload(m: Memory) -> dict[str, Any]:
+        return {"id": m.id, "body": m.body, "hints": list(m.hints)}
+
+    def _memory_hints_block(self) -> str:
+        """Render the always-on hint menu for the system prompt.
+
+        Empty string when the store is missing or has no hints -- callers
+        strip it anyway, but returning "" lets _system_prompt concat
+        without conditional noise.
+        """
+        if self.memory_store is None:
+            return ""
+        hints = self.memory_store.all_hints()
+        if not hints:
+            return ""
+        return (
+            "## Memory hints\n"
+            f"{', '.join(hints)}\n\n"
+            "If any of these look relevant to the current task -- especially "
+            "when thinking hard, retrying a failed approach, or asked to "
+            "remember something -- call recall(hints=[...]) to pull the "
+            "matching memories back into fresh context."
+        )
+
     def _base_tools(self) -> list[dict[str, Any]]:
-        return [
+        tools: list[dict[str, Any]] = [
             {
                 "name": "run_command",
                 "description": "Execute a shell command in the workspace root.",
@@ -59,15 +148,66 @@ class HarnessLoop:
                 },
             },
         ]
+        if self.memory_store is not None:
+            # Memory tools are advertised only when a store is wired.
+            # The matching hint menu in the system prompt tells the model
+            # when to reach for recall; remember is self-descriptive.
+            tools.extend([
+                {
+                    "name": "remember",
+                    "description": (
+                        "Persist a user fact across sessions. `body` is the "
+                        "full memory text; `hints` are short pointer labels "
+                        "(words or phrases, lowercased) used later to recall "
+                        "this memory. Omit hints for always-on facts. "
+                        "The user is asked to approve every write."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "body": {"type": "string"},
+                            "hints": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                        },
+                        "required": ["body"],
+                    },
+                },
+                {
+                    "name": "recall",
+                    "description": (
+                        "Return the full text of saved memories whose hints "
+                        "match any of the given labels. Use when the Memory "
+                        "hints menu lists something relevant to the task."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "hints": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                        },
+                        "required": ["hints"],
+                    },
+                },
+            ])
+        return tools
 
     def _system_prompt(self) -> str:
         rules_block = self.rules_loader.render_system_block(self.touched_paths)
-        return (
-            "You are operating inside a model-agnostic local coding harness.\n"
-            "Internal hidden reasoning traces are not persisted across turns.\n"
-            "Use visible <scratchpad>...</scratchpad> reasoning before acting when helpful.\n\n"
-            f"{rules_block}"
-        ).strip()
+        hints_block = self._memory_hints_block()
+        sections = [
+            "You are operating inside a model-agnostic local coding harness.",
+            "Internal hidden reasoning traces are not persisted across turns.",
+            "Use visible <scratchpad>...</scratchpad> reasoning before acting when helpful.",
+            "",
+            rules_block,
+        ]
+        if hints_block:
+            sections.extend(["", hints_block])
+        return "\n".join(sections).strip()
 
     def _truncate_read(self, text: str, rel: Path) -> str:
         if len(text) <= self.max_read_chars:
@@ -158,9 +298,58 @@ class HarnessLoop:
             )
             return content, res.exit_code != 0
 
+        if name == "remember" and self.memory_store is not None:
+            body = str(arguments.get("body") or "").strip()
+            raw_hints = arguments.get("hints") or []
+            hints = [str(h) for h in raw_hints if isinstance(h, (str, int, float))]
+            if not body:
+                return "remember: body is required and must be non-empty", True
+            if self.approve_memory_write and not self.approve_memory_write(body, hints):
+                return "remember: rejected by user", True
+            mem = self.memory_store.remember(
+                body,
+                hints,
+                source_provider=self.adapter.provider,
+                source_model=self.adapter.name,
+            )
+            # Log the write for audit; source_event_id links to the
+            # assistant turn that issued the tool call. That event id is
+            # not reachable from inside _dispatch_tool (the turn was
+            # appended by step() before dispatch), so we omit it here.
+            # The tool_result event already carries provider/model stamps.
+            self.transcript.append(
+                "memory_write",
+                {"memory_id": mem.id, "body": mem.body, "hints": list(mem.hints)},
+                provider=self.adapter.provider,
+                model=self.adapter.name,
+            )
+            return f"Saved memory #{mem.id} with hints {list(mem.hints)}.", False
+
+        if name == "recall" and self.memory_store is not None:
+            raw_hints = arguments.get("hints") or []
+            hints = [str(h) for h in raw_hints if isinstance(h, (str, int, float))]
+            if not hints:
+                return "recall: hints list is required and must be non-empty", True
+            mems = self.memory_store.recall(hints)
+            if not mems:
+                return f"No memories match hints {hints}.", False
+            lines = [f"Recalled {len(mems)} memor{'y' if len(mems)==1 else 'ies'}:"]
+            for m in mems:
+                hint_str = f" [{', '.join(m.hints)}]" if m.hints else ""
+                lines.append(f"#{m.id}{hint_str} {m.body}")
+            return "\n".join(lines), False
+
         return f"Unknown tool: {name}", True
 
     def step(self, user_text: str, max_turns: int = 16) -> str:
+        # Startup memory load: emit on the first step() of a fresh session,
+        # so the model sees full memory bodies in its first turn. Skipped
+        # when resuming a session that already has a prior load on disk
+        # (tracked by _startup_load_done in __init__).
+        if not self._startup_load_done:
+            self._emit_memory_load("startup")
+            self._startup_load_done = True
+
         self.transcript.append(
             "turn",
             {"message": {"role": "user", "content": user_text}},
@@ -169,14 +358,28 @@ class HarnessLoop:
         for turn_idx in range(max_turns):
             messages = self.transcript.active_messages(target_provider=self.adapter.provider)
             if self.adapter.should_compact(messages, self.last_input_tokens):
-                compacted = self.adapter.compact(messages)
+                # Strip any stale memory_load messages before compacting --
+                # the post-compaction load (appended immediately below)
+                # replaces them. Carrying them into the checkpoint would
+                # leave two memory_load messages in context after rebuild.
+                for_compact = [
+                    m for m in messages if not is_memory_load_message(m)
+                ]
+                compacted = self.adapter.compact(for_compact)
                 self.transcript.append(
                     "compaction",
                     {"messages": compacted},
                     provider=self.adapter.provider,
                     model=self.adapter.name,
                 )
-                messages = compacted
+                # Post-compaction memory load: the compacted checkpoint
+                # dropped the previous memory_load message. Emit a fresh
+                # one so bodies are in recent context when the window
+                # reopens, and rebuild `messages` so this turn sees it.
+                self._emit_memory_load("compaction")
+                messages = self.transcript.active_messages(
+                    target_provider=self.adapter.provider
+                )
 
             tools = self._base_tools() + [self.adapter.edit_tool_spec()]
             result = self.adapter.complete(

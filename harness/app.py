@@ -30,6 +30,7 @@ from . import reloader
 from . import approvals as approvals_mod
 from .adapters.claude_cli_oracle import ClaudeCLIOracle
 from .core_loop import HarnessLoop
+from .memory_store import MemoryStore
 from .progress import make_progress
 from .repl_input import backend_name, enable_line_editing, wrap_for_readline
 from .rules_loader import RulesLoader
@@ -41,6 +42,7 @@ from .ui import Palette, supports_color
 DEFAULT_MODELS = {
     "gemini": "gemini-helium",
     "anthropic": "claude-opus-4-7",
+    "openai": "gpt-5",
     "ollama": "qwen3:8b",
     "mock": "mock-1",
     "claude-cli": "claude-cli",
@@ -66,6 +68,7 @@ def _premium_target(current_backend: str) -> tuple[str, str]:
 
 
 SESSIONS_DIR = Path(".harness_sessions")
+MEMORY_PATH = Path(".harness_memory.sqlite3")
 
 
 # ---- Session paths --------------------------------------------------------
@@ -94,67 +97,95 @@ def build_progress(color_force: bool | None):
     return make_progress(stream=sys.stderr, color=color_force)
 
 
-def make_approver(state: "ReplState"):
-    """Build the approval callback.
+def _run_approval_prompt(
+    state: "ReplState",
+    *,
+    header: str,
+    on_edit=None,
+) -> bool:
+    """Shared [Y/n/(e)dit] prompt used by every approval kind.
 
-    Contract:
-      * Previously-approved patterns in `state.approvals` auto-approve.
-      * Otherwise prompt `[Y/n/(e)dit permissions]`. Enter defaults to yes.
-      * `e` opens the scope picker (narrowest selected to start); the chosen
-        pattern is added to `state.approvals` and the command is approved.
-      * `n` denies; EOF/KeyboardInterrupt deny.
+    Prints `header`, reads a single key, and returns True/False. If `on_edit`
+    is provided and the user chose `e`, it's called with no args and its
+    return value (True/False) is used as the approval outcome -- this is
+    how the shell approver opens the scope picker and the memory approver
+    could later show a body-edit UI. If `on_edit` is None, `e` is treated
+    as `n` (no scope concept applies).
 
     An attached Ctrl-B poller is paused for the whole interaction so the
     poller and the raw-mode read don't race for stdin bytes.
     """
+    palette = state.palette
+    prompt = palette.approval(
+        "[Y/n/(e)dit permissions]: " if on_edit is not None else "[Y/n]: "
+    )
+    poller = state.poller
+    pause_ctx = poller.paused() if poller is not None else contextlib.nullcontext()
+    try:
+        with pause_ctx:
+            sys.stdout.write(header + "\n" + prompt)
+            sys.stdout.flush()
+            ans = _read_approval_key()
+            if ans not in ("", None):
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+            if ans is None:
+                # EOF / closed stdin: deny. A disconnected stdin must
+                # never silently approve, "default yes" or not.
+                return False
+            if ans in ("y", "Y", "\r", "\n", ""):
+                return True
+            if ans in ("n", "N"):
+                print(palette.info("Denied."))
+                return False
+            if ans in ("e", "E") and on_edit is not None:
+                return bool(on_edit())
+            print(palette.info(f"Unrecognized key {ans!r}; denied."))
+            return False
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+
+def make_approver(state: "ReplState"):
+    """Shell-command approver. Delegates the prompt to `_run_approval_prompt`
+    and supplies the scope-picker as its edit handler."""
 
     def _approve(command: str) -> bool:
         if state.approvals.matches(command):
             return True
-
         palette = state.palette
-        header = palette.approval(f"[run_command] {command}")
-        prompt = palette.approval("[Y/n/(e)dit permissions]: ")
-        poller = state.poller
-        pause_ctx = poller.paused() if poller is not None else contextlib.nullcontext()
 
-        try:
-            with pause_ctx:
-                sys.stdout.write(header + "\n" + prompt)
-                sys.stdout.flush()
-                ans = _read_approval_key()
-                # In TTY (single-char) mode, give the user a newline back; in
-                # non-TTY (input() fallback), input() already consumed one.
-                if ans not in ("", None):
-                    sys.stdout.write("\n")
-                    sys.stdout.flush()
-
-                if ans is None:
-                    # EOF / closed stdin: deny. A disconnected stdin must
-                    # never silently approve commands, "default yes" or not.
-                    return False
-                if ans in ("y", "Y", "\r", "\n", ""):
-                    return True
-                if ans in ("n", "N"):
-                    print(palette.info("Denied."))
-                    return False
-                if ans in ("e", "E"):
-                    scopes = approvals_mod.classify(command)
-                    picked = approvals_mod.pick_scope(scopes, palette=palette)
-                    if picked is None:
-                        print(palette.info("Cancelled; command not approved."))
-                        return False
-                    state.approvals.add(picked.pattern)
-                    print(palette.ok(
-                        f"Added session approval: {picked.label} "
-                        f"(pattern={picked.pattern!r})"
-                    ))
-                    return True
-                # Unrecognized key: treat as no.
-                print(palette.info(f"Unrecognized key {ans!r}; denied."))
+        def _pick_scope() -> bool:
+            scopes = approvals_mod.classify(command)
+            picked = approvals_mod.pick_scope(scopes, palette=palette)
+            if picked is None:
+                print(palette.info("Cancelled; command not approved."))
                 return False
-        except (EOFError, KeyboardInterrupt):
-            return False
+            state.approvals.add(picked.pattern)
+            print(palette.ok(
+                f"Added session approval: {picked.label} "
+                f"(pattern={picked.pattern!r})"
+            ))
+            return True
+
+        header = palette.approval(f"[run_command] {command}")
+        return _run_approval_prompt(state, header=header, on_edit=_pick_scope)
+
+    return _approve
+
+
+def make_memory_approver(state: "ReplState"):
+    """Approver for `remember` tool calls. Separate callback (per spec:
+    different payload shape, different risk profile than shell commands,
+    and the pattern cache would be polluted by memory bodies). No `e`
+    path for now -- the picker only makes sense for commands with
+    sliceable scope. If we later add body-edit, slot it in as `on_edit`."""
+
+    def _approve(body: str, hints: list[str]) -> bool:
+        palette = state.palette
+        hint_str = f" [{', '.join(hints)}]" if hints else ""
+        header = palette.approval(f"[remember]{hint_str} {body}")
+        return _run_approval_prompt(state, header=header, on_edit=None)
 
     return _approve
 
@@ -307,6 +338,11 @@ def handle_reload(state: ReplState) -> None:
     palette = state.palette
     try:
         reloaded = reloader.reload_harness("harness")
+        # Preserve the live MemoryStore across /reload. Opening a second
+        # sqlite handle to the same file would work, but handing the
+        # existing one through keeps any in-flight cursor state and
+        # matches how the loop's other collaborators (transcript, approver)
+        # are preserved.
         new_loop = reloader.rebuild_loop(
             state.repo,
             state.store.path,
@@ -314,6 +350,8 @@ def handle_reload(state: ReplState) -> None:
             state.backend,
             state.model,
             approve_command=state.approve_fn,
+            approve_memory_write=state.loop.approve_memory_write,
+            memory_store=state.loop.memory_store,
             reload=False,
         )
         # `rebuild_loop` doesn't know about the progress formatter; reattach
@@ -328,8 +366,8 @@ def handle_reload(state: ReplState) -> None:
 def handle_model_switch(state: ReplState, line: str) -> None:
     palette = state.palette
     parts = line.split()
-    if len(parts) < 2 or parts[1] not in ("gemini", "anthropic", "ollama", "mock"):
-        print(palette.error("Usage: /model <gemini|anthropic|ollama|mock> [model_name]"))
+    if len(parts) < 2 or parts[1] not in ("gemini", "anthropic", "openai", "ollama", "mock"):
+        print(palette.error("Usage: /model <gemini|anthropic|openai|ollama|mock> [model_name]"))
         return
     # Build the adapter first; only commit state once the build succeeds.
     # Previously state.backend/model were set before the build, so a failed
@@ -655,6 +693,9 @@ def _build_repl_state(
     # ReplState instance is reused, so the approver keeps seeing the
     # current poller (and the current palette).
     approve_fn: Callable[[str], bool] | None = None
+    # Memory store lives at the repo root so it survives /reload and /model,
+    # and so sessions in the same workspace share one pool of user facts.
+    memory_store = MemoryStore(repo / MEMORY_PATH)
     loop = HarnessLoop(
         repo_root=repo,
         adapter=reloader.make_adapter(backend, model),
@@ -663,6 +704,7 @@ def _build_repl_state(
         runner=CommandRunner(repo),
         approve_command=approve_fn,
         on_event=progress,
+        memory_store=memory_store,
     )
     state = ReplState(
         repo=repo,
@@ -677,6 +719,8 @@ def _build_repl_state(
     if not auto_approve:
         state.approve_fn = make_approver(state)
         state.loop.approve_command = state.approve_fn
+        # Per the user: memory writes are not gated. make_memory_approver
+        # exists for sessions that want it, but we don't install it here.
     return state
 
 
@@ -798,6 +842,7 @@ def run_oneshot(
         rules_loader=RulesLoader(repo),
         runner=CommandRunner(repo),
         on_event=progress,
+        memory_store=MemoryStore(repo / MEMORY_PATH),
     )
     print(loop.step(prompt))
 
@@ -815,7 +860,7 @@ def build_argparser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--backend",
-        choices=("gemini", "anthropic", "ollama", "mock", "claude-cli"),
+        choices=("gemini", "anthropic", "openai", "ollama", "mock", "claude-cli"),
         default="anthropic",
     )
     parser.add_argument("--model", default=None, help="Model ID (defaults per backend)")

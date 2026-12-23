@@ -25,3 +25,10 @@ venv/
 
 # NOTE: .harness_sessions/ is deliberately tracked for now — transcripts are
 # shared for review. Add it here once that stops being useful.
+
+# Local user-memory sqlite store. Per-workspace, contains facts the user
+# chose to persist; not meant to be shared across machines or in review.
+.harness_memory.sqlite3
+.harness_memory.sqlite3-journal
+.harness_memory.sqlite3-wal
+.harness_memory.sqlite3-shm
