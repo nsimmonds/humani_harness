@@ -1,1 +1,0 @@
-{"event_id": "e41fc3b428774bfca7e37136b5d3fe88", "session_id": "fccf2294ca5b", "kind": "turn", "timestamp": 1797859034.8114681, "payload": {"message": {"role": "user", "content": "I've restarted you, do you retain context yet?"}}, "provider": null, "model": null}

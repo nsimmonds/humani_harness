@@ -1,1 +1,0 @@
-{"event_id": "d5580309589845559e65b07eb543693b", "session_id": "58bbdaed68a4", "kind": "turn", "timestamp": 1797892349.6239302, "payload": {"message": {"role": "user", "content": "Testing local ollama"}}, "provider": null, "model": null}

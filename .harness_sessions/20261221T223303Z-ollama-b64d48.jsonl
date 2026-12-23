@@ -1,2 +1,0 @@
-{"event_id": "0a782af96b7948838220db5b42c6cdba", "session_id": "39c0fb051bcc", "kind": "turn", "timestamp": 1797892388.120584, "payload": {"message": {"role": "user", "content": "Alright, testing again"}}, "provider": null, "model": null}
-{"event_id": "f2c39ea12958424196b70ca0960760f9", "session_id": "39c0fb051bcc", "kind": "turn", "timestamp": 1797892429.12913, "payload": {"message": {"role": "user", "content": "test"}}, "provider": null, "model": null}
