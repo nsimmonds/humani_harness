@@ -23,8 +23,12 @@ venv/
 .idea/
 .vscode/
 
-# NOTE: .harness_sessions/ is deliberately tracked for now — transcripts are
-# shared for review. Add it here once that stops being useful.
+# Session transcripts. Previously tracked so reviewers could inspect them;
+# in day-to-day use the live session's JSONL dirties the worktree on every
+# turn and fights `git pull --rebase`. Transcripts stay on disk locally
+# under .harness_sessions/ for /resume and /reveal; they just aren't
+# checked in anymore.
+.harness_sessions/
 
 # Local user-memory sqlite store. Per-workspace, contains facts the user
 # chose to persist; not meant to be shared across machines or in review.
