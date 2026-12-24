@@ -4,6 +4,7 @@ import io
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from harness import app as app_mod
@@ -45,6 +46,42 @@ class DispatchUsesLiveModuleLookup(unittest.TestCase):
                 app_mod.handle_prompt = original
 
             self.assertEqual(captured, ["hello world"])
+
+
+class PeriodicHelpTips(unittest.TestCase):
+    def test_tips_rotate_every_tenth_model_prompt(self) -> None:
+        state = SimpleNamespace(
+            palette=Palette.make(False),
+            progress=None,
+            loop=SimpleNamespace(step=mock.Mock(return_value="ok")),
+        )
+        command = app_mod._SlashCommand("Example command.", "handle_help")
+        with (
+            mock.patch.object(app_mod, "_SLASH_COMMANDS", {"/example": command}),
+            mock.patch.object(app_mod, "_model_tool_help", return_value="Available tools:\n- example_tool: Example tool."),
+            mock.patch.object(app_mod, "CtrlBPoller"),
+            mock.patch.object(app_mod, "handle_help") as help_handler,
+            mock.patch.object(app_mod, "handle_shell") as shell_handler,
+            mock.patch.object(app_mod, "_premium_swap") as premium_swap,
+            mock.patch.object(app_mod, "_downgrade_swap") as downgrade_swap,
+        ):
+            for count in range(1, 31):
+                with mock.patch("sys.stdout", io.StringIO()) as output:
+                    app_mod.dispatch_repl_command(state, "/example")
+                    app_mod.dispatch_repl_command(state, "!example")
+                    line = {10: "??sample", 20: "!!sample"}.get(count, "sample")
+                    app_mod.dispatch_repl_command(state, line)
+                tips = [line.removeprefix("tip: ") for line in output.getvalue().splitlines()
+                        if line.startswith("tip: ")]
+                self.assertEqual(len(tips), int(count % 10 == 0), count)
+                if tips:
+                    self.assertTrue(tips[0].startswith("example_tool:" if count == 20 else "/example"))
+                premium_swap.assert_called_with(state, enabled=count == 20)
+                downgrade_swap.assert_called_with(state, enabled=count == 10)
+
+        self.assertEqual(state.loop.step.call_args_list, [mock.call("sample")] * 30)
+        self.assertEqual(help_handler.call_count, 30)
+        self.assertEqual(shell_handler.call_count, 30)
 
 
 class LineBreakTokenInHandlePrompt(unittest.TestCase):

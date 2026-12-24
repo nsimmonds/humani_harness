@@ -289,6 +289,7 @@ class ReplState:
         default_factory=approvals_mod.ApprovalStore
     )
     subagent_jobs: dict[str, Future[SubagentResult]] = field(default_factory=dict)
+    prompt_count: int = 0
 
 
 # Dispatcher return values. Strings (not enums) so a reloaded dispatcher stays
@@ -297,16 +298,41 @@ _CONTINUE = "continue"
 _BREAK = "break"
 
 
+@dataclass(frozen=True)
+class _SlashCommand:
+    summary: str
+    handler: str | None = None  # None exits the REPL.
+    usage: str = ""
+    full_line: bool = False
+    background: bool = False
+
+
+_EXIT_COMMAND = _SlashCommand("Exit the REPL (also quit or exit).")
+_SLASH_COMMANDS = {
+    "/help": _SlashCommand("Show this help.", "handle_help"),
+    "/session": _SlashCommand("Show the active session.", "handle_session"),
+    "/reload": _SlashCommand("Reload the harness.", "handle_reload"),
+    "/model": _SlashCommand("Show or switch the active model.", "handle_model_switch", "[backend] [model]", full_line=True),
+    "/fork": _SlashCommand("Branch the transcript.", "handle_fork", "[event_id]", full_line=True),
+    "/reveal": _SlashCommand("Show recorded scratchpads.", "handle_reveal", "[N|all]", full_line=True),
+    "/browse": _SlashCommand("Browse turns and tool results.", "handle_browse"),
+    "/subagent": _SlashCommand("Run a read-only subagent.", "handle_subagent", "[??]<prompt>"),
+    "/subagent-start": _SlashCommand("Start a read-only subagent in the background.", "handle_subagent", "[??]<prompt>", background=True),
+    "/subagent-collect": _SlashCommand("Collect a background subagent result.", "handle_subagent_collect", "<job_id>"),
+    "/quit": _EXIT_COMMAND,
+    "/exit": _EXIT_COMMAND,
+}
+
+
 def dispatch_repl_command(state: ReplState, line: str) -> str:
     """Route one REPL input line to a handler. Returns 'continue' or 'break'.
 
-    Prefix-based routing is intentionally simple so a reload replaces the
-    whole routing table atomically. Handlers do the actual work and are
-    looked up via module attribute access — reload-aware by construction.
+    Slash commands use the same table as help. Handler names are resolved
+    on the live module so rebinding and /reload take effect.
     """
     if not line:
         return _CONTINUE
-    if line in ("/quit", "/exit", "exit", "quit"):
+    if line in ("exit", "quit"):
         return _BREAK
 
     _self = sys.modules[__name__]
@@ -326,28 +352,25 @@ def dispatch_repl_command(state: ReplState, line: str) -> str:
             _self.handle_prompt(state, rest, downgrade=True)
     elif line.startswith("!"):
         _self.handle_shell(state, line[1:].strip())
-    elif line == "/help":
-        _self.handle_help(state)
-    elif line == "/session":
-        _self.handle_session(state)
-    elif line == "/reload":
-        _self.handle_reload(state)
-    elif line == "/subagent-start" or line.startswith("/subagent-start "):
-        _self.handle_subagent(state, line.removeprefix("/subagent-start").strip(), background=True)
-    elif line == "/subagent-collect" or line.startswith("/subagent-collect "):
-        _self.handle_subagent_collect(state, line.removeprefix("/subagent-collect").strip())
-    elif line == "/subagent" or line.startswith("/subagent "):
-        _self.handle_subagent(state, line[len("/subagent"):].strip())
-    elif line.startswith("/model"):
-        _self.handle_model_switch(state, line)
-    elif line.startswith("/fork"):
-        _self.handle_fork(state, line)
-    elif line == "/reveal" or line.startswith("/reveal "):
-        _self.handle_reveal(state, line)
-    elif line == "/browse":
-        _self.handle_browse(state)
     else:
-        _self.handle_prompt(state, line)
+        parts = line.split(maxsplit=1)
+        command = _SLASH_COMMANDS.get(parts[0]) if parts else None
+        if command is None or (len(parts) > 1 and not command.usage):
+            _self.handle_prompt(state, line)
+        elif command.handler is None:
+            return _BREAK
+        else:
+            handler = getattr(_self, command.handler)
+            if command.full_line:
+                handler(state, line)
+            elif command.usage:
+                args = parts[1].strip() if len(parts) > 1 else ""
+                if command.background:
+                    handler(state, args, background=True)
+                else:
+                    handler(state, args)
+            else:
+                handler(state)
     return _CONTINUE
 
 
@@ -376,26 +399,42 @@ def handle_shell(state: ReplState, cmd: str) -> None:
     print(palette.shell_status(tag))
 
 
+def _slash_help_entries() -> list[tuple[str, str]]:
+    return [
+        (f"{name} {command.usage}".rstrip(), command.summary)
+        for name, command in _SLASH_COMMANDS.items()
+    ]
+
+
+def _model_tool_help(state: ReplState) -> str:
+    return tool_menu(tool["name"] for tool in state.loop.model_tools())
+
+
+def _show_periodic_tip(state: ReplState) -> None:
+    # A live ReplState may predate this field after /reload.
+    state.prompt_count = getattr(state, "prompt_count", 0) + 1
+    if state.prompt_count % 10:
+        return
+    tips = [f"{usage} — {summary}" for usage, summary in _slash_help_entries()]
+    tips.extend(line.removeprefix("- ") for line in _model_tool_help(state).splitlines()[1:])
+    if tips:
+        index = (state.prompt_count // 10 - 1) % len(tips)
+        print(state.palette.info(f"tip: {tips[index]}"))
+
+
 def handle_help(state: ReplState) -> None:
     """Show local REPL commands and the current model tool menu."""
+    commands = _slash_help_entries()
+    width = max(len(usage) for usage, _ in commands)
     sections = [
-        "Slash commands:\n"
-        "  /help                              Show this help.\n"
-        "  /session                           Show the active session.\n"
-        "  /reload                            Reload the harness.\n"
-        "  /model [backend] [model]           Show or switch the active model.\n"
-        "  /fork [event_id]                   Branch the transcript.\n"
-        "  /reveal [N|all]                    Show recorded scratchpads.\n"
-        "  /browse                            Browse turns and tool results.\n"
-        "  /subagent [??]<prompt>             Run a read-only subagent.\n"
-        "  /subagent-start [??]<prompt>       Start a read-only subagent in the background.\n"
-        "  /subagent-collect <job_id>         Collect a background subagent result.\n"
-        "  /quit, /exit                       Exit the REPL (also quit or exit).",
+        "\n".join(["Slash commands:", *(
+            f"  {usage:<{width}}  {summary}" for usage, summary in commands
+        )]),
         "Prefixes:\n"
         "  ??<prompt>    Use the low-effort model for one prompt.\n"
         "  !!<prompt>    Use the high-effort model for one prompt.\n"
         "  !<command>    Run a shell command directly.",
-        tool_menu(tool["name"] for tool in state.loop.model_tools()),
+        _model_tool_help(state),
     ]
     print(state.palette.info("\n\n".join(filter(None, sections))))
 
@@ -586,6 +625,7 @@ def _print_subagent_result(state: ReplState, result: SubagentResult) -> None:
 
 def handle_prompt(state: ReplState, line: str, *, premium: bool = False, downgrade: bool = False) -> None:
     palette = state.palette
+    _show_periodic_tip(state)
     # User-facing multi-line convention: `///` becomes a real newline before
     # the prompt is sent to the model. Lets you type structured prompts (e.g.
     # paragraph + bullet list) at a single-line REPL without shelling out to
@@ -1486,7 +1526,7 @@ def run_repl(
     _print_repl_banner(state, backend, model)
     if history_path:
         print(palette.info(f"line editing: {backend_name()} | history: {history_path}"))
-    print(palette.info("Type /help for commands, prompt prefixes, and model tools."))
+    handle_help(state)
     print(palette.info(
         "During a model turn, Ctrl-B toggles the scratchpad spinner ↔ reveal. "
         "Other keystrokes typed during a turn are discarded."
