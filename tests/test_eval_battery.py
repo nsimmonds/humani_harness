@@ -38,7 +38,7 @@ class EvalBattery(unittest.TestCase):
             self.assertFalse(escaped.applied)
             self.assertEqual(escaped.match_mode, "none")
 
-    def test_switch_adapter_strips_foreign_reasoning_and_reanchors_rules(self) -> None:
+    def test_switch_adapter_strips_foreign_reasoning_and_keeps_startup_rules(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "AGENTS.md").write_text("RULE_ALPHA\n", encoding="utf-8")
@@ -69,10 +69,16 @@ class EvalBattery(unittest.TestCase):
             self.assertEqual(loop.step("inspect rules"), "read rules")
 
             loop.switch_adapter(second)
+            self.assertEqual(loop.step("continue"), "switched ok")
             msgs = store.active_messages(target_provider=second.provider)
             assistant_msgs = [m for m in msgs if m.get("role") == "assistant"]
             self.assertTrue(all("reasoning" not in m for m in assistant_msgs))
-            self.assertIn("RULE_ALPHA", loop._system_prompt())
+            startup_rules = [
+                m for m in msgs if m["role"] == "user" and "RULE_ALPHA" in m["content"]
+            ]
+            self.assertEqual(len(startup_rules), 1)
+            self.assertEqual(msgs[0], startup_rules[0])
+            self.assertNotIn("RULE_ALPHA", loop._system_prompt())
 
     def test_compaction_checkpoint_preserves_tail_and_drops_old_turns(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

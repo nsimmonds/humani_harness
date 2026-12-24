@@ -74,6 +74,7 @@ class HarnessLoop:
         # transcript may already carry a prior-session load if we're
         # resuming -- which we detect by scanning events.
         self._startup_load_done: bool = self._prior_memory_load_exists()
+        self._startup_rules_checked = False
 
     def switch_adapter(self, new_adapter: ModelAdapter) -> None:
         self.adapter = new_adapter
@@ -278,26 +279,28 @@ class HarnessLoop:
         return tools
 
     def _system_prompt(self) -> str:
-        rules_block = self.rules_loader.render_system_block(self.touched_paths)
-        hints_block = self._memory_hints_block()
-        sections = [
-            "You are a model-agnostic local coding harness.",
-            "Internal hidden reasoning traces are not persisted across turns.",
-            "Use visible <scratchpad>...</scratchpad> reasoning before acting.",
-            # Scratchpads get elided before the next turn (they were the model's
-            # own prior reasoning; see rule #1 in AGENTS.md). The scratchpad_summary
-            # tag is the durable continuity channel: it is NOT elided, so anything
-            # restated inside it survives into the next turn.
-            "If reasoning in your scratchpad needs to carry over to the next turn "
-            "(e.g. 'currently pursuing hypothesis X because Y'), summarize it in a "
-            "<scratchpad_summary>...</scratchpad_summary> tag. Scratchpads are "
-            "elided between turns; scratchpad_summary tags are not.",
-            "",
-            rules_block,
-        ]
-        if hints_block:
-            sections.extend(["", hints_block])
-        return "\n".join(sections).strip()
+        prompt_path = Path(__file__).resolve().parents[1] / "SYSTEM_PROMPT.md"
+        try:
+            prompt = prompt_path.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            prompt = "You are a model-agnostic local coding harness."
+        return "\n\n".join(filter(None, (prompt, self._memory_hints_block())))
+
+    def _load_startup_rules(self) -> None:
+        if any(
+            ev.kind == "turn" and ev.payload.get("startup_rules") is True
+            for ev in self.transcript.events()
+        ):
+            return
+        rules = self.rules_loader.render_system_block()
+        if rules:
+            self.transcript.append(
+                "turn",
+                {
+                    "startup_rules": True,
+                    "message": {"role": "user", "content": rules},
+                },
+            )
 
     def _truncate_read(self, text: str, rel: Path) -> str:
         if len(text) <= self.max_read_chars:
@@ -528,6 +531,10 @@ class HarnessLoop:
         return f"Unknown tool: {name}", True
 
     def step(self, user_text: str, max_turns: int = 16) -> str:
+        if not self._startup_rules_checked:
+            self._load_startup_rules()
+            self._startup_rules_checked = True
+
         # Startup memory load: emit on the first step() of a fresh session,
         # so the model sees full memory bodies in its first turn. Skipped
         # when resuming a session that already has a prior load on disk
