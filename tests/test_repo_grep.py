@@ -248,9 +248,23 @@ class RepoGrepTest(unittest.TestCase):
     def test_oversized_nested_path_keeps_valid_page_and_pagination_progress(self) -> None:
         path = "/".join(["nested" + str(i) + "n" * 195 for i in range(11)] + ["target.txt"])
         self.assertGreater(len(path), 2000)
-        self._write(path, "needle once\nneedle again\n")
+        # Exercise the actual ingestion and paging without depending on PATH_MAX.
+        records = [
+            {
+                "type": "match",
+                "data": {
+                    "path": {"text": path},
+                    "line_number": number,
+                    "lines": {"text": text},
+                    "submatches": [{"start": 0}],
+                },
+            }
+            for number, text in enumerate(("needle once\n", "needle again\n"), 1)
+        ]
+        raw = "\n".join(json.dumps(record) for record in records).encode("utf-8")
         loop = self._loop()
-        summary = self._call(loop, "repo_grep", pattern="needle", path=path)
+        with mock.patch("harness.repo_grep._capture_search", return_value=(raw, False)):
+            summary = self._call(loop, "repo_grep", pattern="needle")
         self.assertEqual(summary["match_count"], 2)
         page = self._call(loop, "grep_results", search_id=summary["search_id"], limit=1)
         self.assertEqual(page["results"][0]["line"], 1)

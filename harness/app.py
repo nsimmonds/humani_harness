@@ -38,6 +38,7 @@ from .repl_input import backend_name, enable_line_editing, wrap_for_readline
 from .rules_loader import RulesLoader
 from .sandbox import CommandRunner
 from .subagent import SubagentResult, spawn_subagent
+from .tool_registry import tool_menu
 from .tool_result_store import ToolResultStore, default_store_path as default_tool_result_store_path
 from .transcript import TranscriptStore, fork_transcript
 from .ui import Palette, strip_ansi, supports_color
@@ -325,6 +326,8 @@ def dispatch_repl_command(state: ReplState, line: str) -> str:
             _self.handle_prompt(state, rest, downgrade=True)
     elif line.startswith("!"):
         _self.handle_shell(state, line[1:].strip())
+    elif line == "/help":
+        _self.handle_help(state)
     elif line == "/session":
         _self.handle_session(state)
     elif line == "/reload":
@@ -371,6 +374,30 @@ def handle_shell(state: ReplState, cmd: str) -> None:
     status = "timed out" if res.timed_out else f"exit {res.exit_code}"
     tag = f"[{status}{', output truncated' if res.truncated else ''}]"
     print(palette.shell_status(tag))
+
+
+def handle_help(state: ReplState) -> None:
+    """Show local REPL commands and the current model tool menu."""
+    sections = [
+        "Slash commands:\n"
+        "  /help                              Show this help.\n"
+        "  /session                           Show the active session.\n"
+        "  /reload                            Reload the harness.\n"
+        "  /model [backend] [model]           Show or switch the active model.\n"
+        "  /fork [event_id]                   Branch the transcript.\n"
+        "  /reveal [N|all]                    Show recorded scratchpads.\n"
+        "  /browse                            Browse turns and tool results.\n"
+        "  /subagent [??]<prompt>             Run a read-only subagent.\n"
+        "  /subagent-start [??]<prompt>       Start a read-only subagent in the background.\n"
+        "  /subagent-collect <job_id>         Collect a background subagent result.\n"
+        "  /quit, /exit                       Exit the REPL (also quit or exit).",
+        "Prefixes:\n"
+        "  ??<prompt>    Use the low-effort model for one prompt.\n"
+        "  !!<prompt>    Use the high-effort model for one prompt.\n"
+        "  !<command>    Run a shell command directly.",
+        tool_menu(tool["name"] for tool in state.loop.model_tools()),
+    ]
+    print(state.palette.info("\n\n".join(filter(None, sections))))
 
 
 def handle_session(state: ReplState) -> None:
@@ -1459,11 +1486,7 @@ def run_repl(
     _print_repl_banner(state, backend, model)
     if history_path:
         print(palette.info(f"line editing: {backend_name()} | history: {history_path}"))
-    print(palette.info(
-        "Commands: !<shell cmd>, !!<prompt> (one-shot premium), ??<prompt> (one-shot downgrade), "
-        "/subagent [??]<prompt>, /subagent-start [??]<prompt>, /subagent-collect <job_id>, "
-        "/reload, /model <backend> [model], /fork [event_id], /reveal [N|all], /browse, /session, /quit"
-    ))
+    print(palette.info("Type /help for commands, prompt prefixes, and model tools."))
     print(palette.info(
         "During a model turn, Ctrl-B toggles the scratchpad spinner ↔ reveal. "
         "Other keystrokes typed during a turn are discarded."

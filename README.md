@@ -8,15 +8,23 @@
 
 ![Portrait of Terence](Portrait_of_Terence_from_Vaticana%2C_Vat._lat.jpg)
 
+# Philosophy
+
+Models are a commodity product, their outputs are largely fungible. Tooling that ties you to one model leaves you at the mercy of the provider, who can change behavior on a whim or alter your outputs, and who can unilaterally change the terms of your agreements on the fly. With Humani, the human is in the driver's seat. the harness is your mighty steed, and the model is a thing the harness *uses*. You can swap on the fly, Humani shouldn't even notice that it is using something else, although model provenance is logged. Humani works best if you use "you" consistently to refer to the harness itself if you use natural language prompts.
+
 # Humani Harness
 
 A model-agnostic coding harness written in Python. Humani is a human-in-the-loop harness; it can call subagents but the intent is for the user to drive. Other harnesses will likely work better for "vibecoding" or massive untouched agent swarms. Humani is opinoinated and it believes the best software is written in "centaur mode", which involves a human mind driving a powerful engine. I guess I mixed metaphors there, maybe it's more like Headmaster Transformer mode.
 
-Humani has a dynamic reload feature. Changes outside of `cli.py` can be reloaded with a /reload command while working. This *can* break the harness, you have been warned. Don't do that if you're not confident you can fix it.
+## Featured Features
 
-# Philosophy
-
-Models are a commodity product, their outputs are largely fungible. Tooling that ties you to one model leaves you at the mercy of the provider, who can change behavior on a whim or alter your outputs, and who can unilaterally change the terms of your agreements on the fly. With Humani, the human is in the driver's seat. the harness is your mighty steed, and the model is a thing the harness *uses*. You can swap on the fly, Humani shouldn't even notice that it is using something else, although model provenance is logged. Humani works best if you use "you" consistently to refer to the harness itself if you use natural language prompts.
+* Hot swapping models without interrupting the conversation
+* A rich turn browser at `/browse` that will page you through the full context of each historic turn
+* Native tooling that operates very quickly and doesn't pollute context
+* Token optimmization via various levers
+* No opaqueness, the model explains what it's doing out loud
+* A robust, hierachical memory system, with per-repo memories and user memories stored in lightweight DBs rather than flat files
+* Increased determinism by restricting model behavior and funneling actions through approved channels
 
 ## Getting started
 

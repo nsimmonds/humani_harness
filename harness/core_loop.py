@@ -352,6 +352,10 @@ class HarnessLoop:
             tools.extend([self._remember_spec(), self._recall_spec()])
         return tools
 
+    def model_tools(self) -> list[dict[str, Any]]:
+        """Return the model tools enabled for this session."""
+        return self._base_tools() + [edit_tool_spec()]
+
     def _system_prompt(self, tools: list[dict[str, Any]] | None = None) -> str:
         prompt_path = Path(__file__).resolve().parents[1] / "SYSTEM_PROMPT.md"
         try:
@@ -359,7 +363,7 @@ class HarnessLoop:
         except FileNotFoundError:
             prompt = "You are a model-agnostic local coding harness."
         if tools is None:
-            tools = self._base_tools() + [edit_tool_spec()]
+            tools = self.model_tools()
         menu = tool_menu(tool["name"] for tool in tools)
         return "\n\n".join(filter(None, (prompt, menu, self._memory_hints_block())))
 
@@ -788,7 +792,6 @@ class HarnessLoop:
 
         truncate_tr = self.tool_result_store is not None
         recovering = False
-        status_after_tools = False
         # Reserve one extra request so a silent reply on the last allowed
         # model turn still gets a chance to produce a visible status.
         for turn_idx in range(max_turns + 1):
@@ -825,11 +828,7 @@ class HarnessLoop:
                     truncate_tool_results=truncate_tr,
                 )
 
-            tools = [] if recovering else self._base_tools() + [edit_tool_spec()]
-            if status_after_tools and not recovering:
-                # Prompt after the complete batch to keep tool calls and their
-                # results paired. This prompt is not persisted in the transcript.
-                messages = [*messages, {"role": "user", "content": "status"}]
+            tools = [] if recovering else self.model_tools()
             result = self.adapter.complete(
                 self._system_prompt(tools), without_message_metadata(messages), tools,
                 on_event=self.on_event,
@@ -909,7 +908,6 @@ class HarnessLoop:
                     )
                     is_error = True
                 self._append_tool_result(tc.id, tc.name, output, is_error)
-            status_after_tools = True
 
         self.transcript.append(
             "truncated",
