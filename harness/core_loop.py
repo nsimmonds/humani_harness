@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 from pathlib import Path
 from typing import Any, Callable
 
@@ -172,119 +173,119 @@ class HarnessLoop:
             return ("repo", "user")
         return (getattr(store, "scope_label", "user"),)
 
+    @model_tool(name="run_command", brief="Run a shell command in the workspace.")
+    def _run_command_spec(self) -> dict[str, Any]:
+        return {
+            "parameters": {
+                "type": "object",
+                "properties": {"command": {"type": "string"}},
+                "required": ["command"],
+            },
+        }
+
+    @model_tool(name="read_file", brief="Read a file or line range.")
+    def _read_file_spec(self) -> dict[str, Any]:
+        return {
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "UTF-8 file relative to the workspace root."},
+                    "start_line": {"type": "integer", "description": "First line to read, 1-indexed and inclusive."},
+                    "end_line": {"type": "integer", "description": "Last line to read, 1-indexed and inclusive."},
+                },
+                "required": ["path"],
+            },
+        }
+
+    @model_tool(name="recall_tool_result", brief="Retrieve a truncated tool result.")
+    def _recall_tool_result_spec(self) -> dict[str, Any]:
+        return {
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tool_id": {"type": "string", "description": "ID of the original tool call."},
+                },
+                "required": ["tool_id"],
+            },
+        }
+
+    @model_tool(name="remember", brief="Save a fact across sessions with user approval.")
+    def _remember_spec(self) -> dict[str, Any]:
+        scopes = self._memory_write_scopes()
+        properties: dict[str, Any] = {
+            "body": {"type": "string", "description": "Full text of the fact to save."},
+            "hints": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Short lowercase recall labels. Omit for always-on facts.",
+            },
+        }
+        if len(scopes) > 1:
+            properties["scope"] = {
+                "type": "string",
+                "enum": list(scopes),
+                "description": "Defaults to repo. Use user for facts that cross projects.",
+            }
+        return {
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": ["body"],
+            },
+        }
+
+    @model_tool(name="recall", brief="Find saved facts by hint.")
+    def _recall_spec(self) -> dict[str, Any]:
+        return {
+            "parameters": {
+                "type": "object",
+                "properties": {"hints": {"type": "array", "items": {"type": "string"}}},
+                "required": ["hints"],
+            },
+        }
+
+    @model_tool(name="git_commit", brief="Commit staged changes without staging files.")
+    def _git_commit_spec(self) -> dict[str, Any]:
+        return {
+            "parameters": {
+                "type": "object",
+                "properties": {"message": {"type": "string"}},
+                "required": ["message"],
+                "additionalProperties": False,
+            },
+        }
+
+    @model_tool(name="git_push", brief="Push using the repository’s Git configuration.")
+    def _git_push_spec(self) -> dict[str, Any]:
+        return {
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+        }
+
     def _base_tools(self) -> list[dict[str, Any]]:
-        tools: list[dict[str, Any]] = [
-            {
-                "name": "run_command",
-                "description": "Execute a shell command in the workspace root.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"command": {"type": "string"}},
-                    "required": ["command"],
-                },
-            },
-            {
-                "name": "read_file",
-                "description": (
-                    "Read a UTF-8 text file relative to the workspace root. "
-                    "Optional `start_line` and `end_line` (1-indexed, inclusive) "
-                    "return only that slice; without them the whole file is "
-                    "returned. When a slice is requested the result is prefixed "
-                    "with `[read_file <path> lines X-Y of N]` so you can tell "
-                    "the range was honored."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string"},
-                        "start_line": {"type": "integer"},
-                        "end_line": {"type": "integer"},
-                    },
-                    "required": ["path"],
-                },
-            },
+        tools = [
+            self._run_command_spec(), self._read_file_spec(),
+            self._git_commit_spec(), self._git_push_spec(),
         ]
         if self.tool_result_store is not None:
-            # Advertised only when the K/V is wired. The context renderer
-            # pairs this with a truncation suffix on every >2KB tool_result
-            # so the model always knows the recall path exists.
-            tools.append({
-                "name": "recall_tool_result",
-                "description": (
-                    "Fetch the full body of a prior tool_result by its "
-                    "tool_call_id. Use when a tool_result in your context "
-                    "was truncated and you need the full text. Put the "
-                    "recalled content into a <scratchpad> so it's elided "
-                    "on the next turn rather than bloating context."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {"tool_id": {"type": "string"}},
-                    "required": ["tool_id"],
-                },
-            })
+            tools.append(self._recall_tool_result_spec())
         if self.memory_store is not None:
-            # Memory tools are advertised only when a store is wired.
-            # The matching hint menu in the system prompt tells the model
-            # when to reach for recall; remember is self-descriptive.
-            scopes = self._memory_write_scopes()
-            scope_description = (
-                'Default: repo. Set `scope="user"` for facts that cross projects. '
-                if len(scopes) > 1 else ""
-            )
-            tools.extend([
-                {
-                    "name": "remember",
-                    "description": (
-                        "Persist a user fact across sessions. `body` is the "
-                        "full memory text; `hints` are short pointer labels "
-                        "(words or phrases, lowercased) used later to recall "
-                        "this memory. Omit hints for always-on facts. "
-                        f"{scope_description}"
-                        "The user is asked to approve every write."
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "body": {"type": "string"},
-                            "hints": {
-                                "type": "array",
-                                "items": {"type": "string"},
-                            },
-                            **({"scope": {"type": "string", "enum": list(scopes)}}
-                               if len(scopes) > 1 else {}),
-                        },
-                        "required": ["body"],
-                    },
-                },
-                {
-                    "name": "recall",
-                    "description": (
-                        "Return the full text of saved memories whose hints "
-                        "match any of the given labels. Use when the Memory "
-                        "hints menu lists something relevant to the task."
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "hints": {
-                                "type": "array",
-                                "items": {"type": "string"},
-                            },
-                        },
-                        "required": ["hints"],
-                    },
-                },
-            ])
+            tools.extend([self._remember_spec(), self._recall_spec()])
         return tools
 
-    def _system_prompt(self) -> str:
+    def _system_prompt(self, tools: list[dict[str, Any]] | None = None) -> str:
         prompt_path = Path(__file__).resolve().parents[1] / "SYSTEM_PROMPT.md"
         try:
             prompt = prompt_path.read_text(encoding="utf-8").strip()
         except FileNotFoundError:
             prompt = "You are a model-agnostic local coding harness."
-        return "\n\n".join(filter(None, (prompt, self._memory_hints_block())))
+        if tools is None:
+            tools = self._base_tools() + [edit_tool_spec()]
+        menu = tool_menu(tool["name"] for tool in tools)
+        return "\n\n".join(filter(None, (prompt, menu, self._memory_hints_block())))
 
     def _load_startup_rules(self) -> None:
         if any(
@@ -354,6 +355,25 @@ class HarnessLoop:
             except Exception:
                 pass
 
+    def _run_git(self, argv: list[str]) -> tuple[str, bool]:
+        command = shlex.join(argv)
+        if self.approve_command and not self.approve_command(command):
+            return f"Command rejected by user: {command}", True
+        try:
+            result = self.runner.run_argv(argv)
+        except OSError as exc:
+            return f"Could not run Git: {exc}", True
+        return self._format_command_result(result)
+
+    @staticmethod
+    def _format_command_result(result: CommandResult) -> tuple[str, bool]:
+        return (
+            f"exit_code={result.exit_code}\n"
+            f"stdout:\n{strip_ansi(result.stdout)}\n"
+            f"stderr:\n{strip_ansi(result.stderr)}",
+            result.exit_code != 0,
+        )
+
     def _dispatch_tool(
         self,
         name: str,
@@ -361,6 +381,17 @@ class HarnessLoop:
         *,
         source_event_id: str | None = None,
     ) -> tuple[str, bool]:
+        if name == "git_commit":
+            message = arguments.get("message")
+            if set(arguments) != {"message"} or not isinstance(message, str) or not message.strip() or "\x00" in message:
+                return "git_commit requires a non-empty message and no other arguments.", True
+            return self._run_git(["git", "commit", "-m", message])
+
+        if name == "git_push":
+            if arguments:
+                return "git_push accepts no arguments.", True
+            return self._run_git(["git", "push"])
+
         if name == EDIT_TOOL_NAME:
             outcome = apply_substring_edit(arguments, self.repo_root)
             self.touched_paths.append(outcome.path)
@@ -427,13 +458,7 @@ class HarnessLoop:
                 )
             if self.approve_command and not self.approve_command(cmd):
                 return f"Command rejected by user: {cmd}", True
-            res = self.runner.run(cmd)
-            content = (
-                f"exit_code={res.exit_code}\n"
-                f"stdout:\n{strip_ansi(res.stdout)}\n"
-                f"stderr:\n{strip_ansi(res.stderr)}"
-            )
-            return content, res.exit_code != 0
+            return self._format_command_result(self.runner.run(cmd))
 
         if name == "remember" and self.memory_store is not None:
             body = str(arguments.get("body") or "").strip()
@@ -581,7 +606,7 @@ class HarnessLoop:
 
             tools = self._base_tools() + [edit_tool_spec()]
             result = self.adapter.complete(
-                self._system_prompt(), messages, tools, on_event=self.on_event
+                self._system_prompt(tools), messages, tools, on_event=self.on_event
             )
             self.last_input_tokens = result.input_tokens
 

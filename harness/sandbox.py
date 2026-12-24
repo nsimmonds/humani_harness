@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,10 +54,16 @@ class CommandRunner:
         return text[:head] + marker + text[-tail:], True
 
     def run(self, command: str) -> CommandResult:
+        return self._run(command, shell=True, display=command)
+
+    def run_argv(self, argv: list[str]) -> CommandResult:
+        return self._run(argv, shell=False, display=shlex.join(argv))
+
+    def _run(self, command: str | list[str], *, shell: bool, display: str) -> CommandResult:
         try:
             proc = subprocess.run(
                 command,
-                shell=True,
+                shell=shell,
                 cwd=self.cwd,
                 capture_output=True,
                 text=True,
@@ -66,7 +73,7 @@ class CommandRunner:
             stdout, out_trunc = self._truncate(proc.stdout)
             stderr, err_trunc = self._truncate(proc.stderr)
             return CommandResult(
-                command=command,
+                command=display,
                 exit_code=proc.returncode,
                 stdout=stdout,
                 stderr=stderr,
@@ -78,7 +85,7 @@ class CommandRunner:
             stdout, out_trunc = self._truncate(stdout_raw)
             stderr, err_trunc = self._truncate(stderr_raw)
             return CommandResult(
-                command=command,
+                command=display,
                 exit_code=-1,
                 stdout=stdout,
                 stderr=stderr,

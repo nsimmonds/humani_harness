@@ -13,20 +13,15 @@ EDIT_TOOL_NAME = "edit_file"
 
 @model_tool(
     name=EDIT_TOOL_NAME,
-    brief="Replace an exact substring in a workspace file; include surrounding context to make the match unique.",
+    brief="Replace text in a workspace file.",
 )
 def edit_tool_spec() -> dict[str, Any]:
     return {
-        "name": EDIT_TOOL_NAME,
-        "description": (
-            "Replace an exact substring in a UTF-8 file inside the workspace. "
-            "Include enough surrounding context to uniquely identify the target."
-        ),
         "parameters": {
             "type": "object",
             "properties": {
-                "path": {"type": "string"},
-                "old_string": {"type": "string"},
+                "path": {"type": "string", "description": "UTF-8 file relative to the workspace root."},
+                "old_string": {"type": "string", "description": "Exact text with enough context to match uniquely."},
                 "new_string": {"type": "string"},
             },
             "required": ["path", "old_string", "new_string"],
