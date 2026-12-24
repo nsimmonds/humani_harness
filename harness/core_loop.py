@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import re
-import shlex
 from pathlib import Path
 from typing import Any, Callable
 
@@ -244,32 +243,31 @@ class HarnessLoop:
             },
         }
 
-    @model_tool(name="git_commit", brief="Commit staged changes without staging files.")
-    def _git_commit_spec(self) -> dict[str, Any]:
+    @model_tool(name="git", brief="Inspect changes, stage paths, commit, or push.")
+    def _git_spec(self) -> dict[str, Any]:
         return {
             "parameters": {
                 "type": "object",
-                "properties": {"message": {"type": "string"}},
-                "required": ["message"],
-                "additionalProperties": False,
-            },
-        }
-
-    @model_tool(name="git_push", brief="Push using the repository’s Git configuration.")
-    def _git_push_spec(self) -> dict[str, Any]:
-        return {
-            "parameters": {
-                "type": "object",
-                "properties": {},
+                "properties": {
+                    "command": {"type": "string", "enum": ["status", "diff", "add", "commit", "push"]},
+                    "args": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            'Optional arguments. Commit: ["-m", "message"]. Push: none. '
+                            'Status: --short, --branch, --porcelain. '
+                            'Diff: --staged, --cached, --stat, --name-only, --name-status, --check. '
+                            'Add: explicit workspace-relative paths, no flags or globs.'
+                        ),
+                    },
+                },
+                "required": ["command"],
                 "additionalProperties": False,
             },
         }
 
     def _base_tools(self) -> list[dict[str, Any]]:
-        tools = [
-            self._run_command_spec(), self._read_file_spec(),
-            self._git_commit_spec(), self._git_push_spec(),
-        ]
+        tools = [self._run_command_spec(), self._read_file_spec(), self._git_spec()]
         if self.tool_result_store is not None:
             tools.append(self._recall_tool_result_spec())
         if self.memory_store is not None:
@@ -356,9 +354,6 @@ class HarnessLoop:
                 pass
 
     def _run_git(self, argv: list[str]) -> tuple[str, bool]:
-        command = shlex.join(argv)
-        if self.approve_command and not self.approve_command(command):
-            return f"Command rejected by user: {command}", True
         try:
             result = self.runner.run_argv(argv)
         except OSError as exc:
@@ -374,6 +369,56 @@ class HarnessLoop:
             result.exit_code != 0,
         )
 
+    def _is_git_add_path(self, value: str) -> bool:
+        if not value or value.startswith(("-", ":")):
+            return False
+        if any(char in value for char in "*?[\\"):
+            return False
+        path = Path(value)
+        if path.is_absolute() or ".." in path.parts:
+            return False
+        try:
+            target = (self.repo_root / path).resolve()
+        except (OSError, RuntimeError):
+            return False
+        return self.repo_root in target.parents
+
+    def _dispatch_git(self, arguments: dict[str, Any]) -> tuple[str, bool]:
+        command = arguments.get("command")
+        if command not in ("status", "diff", "add", "commit", "push"):
+            return (
+                "Git allows only status, diff, add, commit, and push. "
+                "Ask the user for permission to use another subcommand.",
+                True,
+            )
+
+        args = arguments.get("args", [])
+        if (
+            arguments.keys() - {"command", "args"}
+            or not isinstance(args, list)
+            or any(not isinstance(arg, str) or "\x00" in arg for arg in args)
+        ):
+            return "Git requires a command and an optional array of string arguments.", True
+
+        if command == "commit":
+            allowed = len(args) == 2 and args[0] == "-m" and bool(args[1].strip())
+        elif command == "push":
+            allowed = not args
+        elif command == "add":
+            allowed = bool(args) and all(self._is_git_add_path(path) for path in args)
+        elif command == "status":
+            allowed = set(args) <= {"--short", "--branch", "--porcelain"}
+        else:
+            allowed = set(args) <= {"--staged", "--cached", "--stat", "--name-only", "--name-status", "--check"}
+        if not allowed:
+            return f"Unsupported arguments for git {command}. Ask the user for permission to use them.", True
+
+        if command == "diff":
+            args = ["--no-ext-diff", "--no-textconv", *args]
+        elif command == "add":
+            args = ["--", *args]
+        return self._run_git(["git", command, *args])
+
     def _dispatch_tool(
         self,
         name: str,
@@ -381,16 +426,8 @@ class HarnessLoop:
         *,
         source_event_id: str | None = None,
     ) -> tuple[str, bool]:
-        if name == "git_commit":
-            message = arguments.get("message")
-            if set(arguments) != {"message"} or not isinstance(message, str) or not message.strip() or "\x00" in message:
-                return "git_commit requires a non-empty message and no other arguments.", True
-            return self._run_git(["git", "commit", "-m", message])
-
-        if name == "git_push":
-            if arguments:
-                return "git_push accepts no arguments.", True
-            return self._run_git(["git", "push"])
+        if name == "git":
+            return self._dispatch_git(arguments)
 
         if name == EDIT_TOOL_NAME:
             outcome = apply_substring_edit(arguments, self.repo_root)
