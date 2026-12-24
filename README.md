@@ -1,12 +1,10 @@
 # "Humani"
 
-Latin
-  Adjective
-   hūmānī
+"Humani", genitive of "humanus", meaning "of human". The Humani Harness is a human-in-the-loop coding harness designed for clarity into what your agents have done and are doing. It's intended for users who want to work in "pair programming" mode with agents rather than expect them to do all the work. Feel free to use it however you like, but both philosophically and practically the editorial we here believe that LLMs are tools, important ones, but ones that should be working alongside humans.
 
-    inflection of hūmānus:
-      nominative/vocative masculine plural
-      genitive masculine/neuter singular
+```Homo sum; humani nihil a me alienum puto```
+
+![Portrait of Terence](Portrait_of_Terence_from_Vaticana%2C_Vat._lat.jpg)
 
 # Humani Harness
 
@@ -219,3 +217,7 @@ Opt out or override via env vars:
   not enabled by this harness (doing so would require echoing the
   `thought_signature` back on the next turn, violating the no-opaque-reasoning
   principle); Claude's natural preamble text streams as the progress signal.
+
+## Image credit
+
+[Portrait of Terence from the Vatican Library manuscript](https://commons.wikimedia.org/wiki/File:Portrait_of_Terence_from_Vaticana%2C_Vat._lat.jpg), via Wikimedia Commons.
