@@ -30,6 +30,11 @@ _SCRATCH_RE = re.compile(
     re.DOTALL,
 )
 
+def strip_scratchpads(text: str) -> str:
+    """Remove scratchpad blocks, including any unterminated trailing block."""
+    return _SCRATCH_RE.sub("", text)
+
+
 # Total rendered size cap for a single tool_result (head + recall suffix).
 # Picked large enough to swallow most run_command outputs and short file
 # reads whole (so the model doesn't round-trip through recall_tool_result

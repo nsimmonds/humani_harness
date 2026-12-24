@@ -1,8 +1,22 @@
-# humani_harness
+# "Humani"
+
+Latin
+  Adjective
+   hūmānī
+
+    inflection of hūmānus:
+      nominative/vocative masculine plural
+      genitive masculine/neuter singular
+
+# Humani Harness
 
 A model-agnostic coding harness written in Python. Humani is a human-in-the-loop harness; it can call subagents but the intent is for the user to drive. Other harnesses will likely work better for "vibecoding" or massive untouched agent swarms. Humani is opinoinated and it believes the best software is written in "centaur mode", which involves a human mind driving a powerful engine. I guess I mixed metaphors there, maybe it's more like Headmaster Transformer mode.
 
 Humani has a dynamic reload feature. Changes outside of `cli.py` can be reloaded with a /reload command while working. This *can* break the harness, you have been warned. Don't do that if you're not confident you can fix it.
+
+# Philosophy
+
+Models are a commodity product, their outputs are largely fungible. Tooling that ties you to one model leaves you at the mercy of the provider, who can change behavior on a whim or alter your outputs, and who can unilaterally change the terms of your agreements on the fly. With Humani, the human is in the driver's seat. the harness is your mighty steed, and the model is a thing the harness *uses*. You can swap on the fly, Humani shouldn't even notice that it is using something else, although model provenance is logged. Humani works best if you use "you" consistently to refer to the harness itself if you use natural language prompts.
 
 ## Getting started
 

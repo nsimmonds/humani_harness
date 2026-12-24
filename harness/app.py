@@ -13,6 +13,7 @@ import contextlib
 import os
 import sys
 import threading
+import tomllib
 import uuid
 
 try:  # POSIX terminal primitives for the single-key approval read
@@ -39,57 +40,30 @@ from .sandbox import CommandRunner
 from .subagent import SubagentResult, spawn_subagent
 from .tool_result_store import ToolResultStore, default_store_path as default_tool_result_store_path
 from .transcript import TranscriptStore, fork_transcript
-from .ui import Palette, supports_color
+from .ui import Palette, strip_ansi, supports_color
 
 
-DEFAULT_MODELS = {
-    "gemini": "gemini-helium",
-    "anthropic": "claude-opus-4-7",
-    "openai": "gpt-6.2-sol",
-    "vercel": "anthropic/claude-opus-4.7",
-    "ollama": "qwen3:8b",
-    "mock": "mock-1",
-    "claude-cli": "claude-cli",
-}
+with Path(__file__).with_name("models.toml").open("rb") as _model_file:
+    _model_config = tomllib.load(_model_file)
+DEFAULT_MODELS: dict[str, str] = _model_config["backends"]
+MODEL_PROFILES: dict[str, dict[str, str]] = _model_config["profiles"]
 
 
-# ---- Premium (`!!` prefix) configuration ----------------------------------
-#
-# The REPL recognizes `!!<prompt>` as a one-shot escalation to a stronger
-# model for a single `step()` call, then reverts to the session's normal
-# adapter. The target is configured via environment variables so model IDs
-# aren't hardcoded in the harness. If unset, `!!` falls back to the opus
-# default on the anthropic backend.
-#
-# Backend defaults to "anthropic" (not the current backend) because the
-# default premium model is pinned to an anthropic model; falling back to
-# the session backend would try, e.g., ollama/claude-opus-4-7 and fail.
-# Override both env vars together if you want a non-anthropic premium.
-#
-#   HUMANI_PREMIUM_BACKEND   (optional; default: "anthropic")
-#   HUMANI_PREMIUM_MODEL     (optional; default: "claude-opus-4-7")
+def _profile_target(profile: str, env_prefix: str) -> tuple[str, str]:
+    target = MODEL_PROFILES[profile]
+    backend = os.environ.get(f"{env_prefix}_BACKEND") or target["backend"]
+    model = os.environ.get(f"{env_prefix}_MODEL")
+    if not model:
+        model = target["model"] if backend == target["backend"] else DEFAULT_MODELS[backend]
+    return backend, model
 
 
 def _premium_target() -> tuple[str, str]:
-    backend = os.environ.get("HUMANI_PREMIUM_BACKEND") or "anthropic"
-    model = os.environ.get("HUMANI_PREMIUM_MODEL") or "claude-opus-4-7"
-    return backend, model
-
-
-# ---- Downgrade (`??` prefix) configuration --------------------------------
-#
-# Mirror of `!!`: `??<prompt>` swaps to a cheaper/smaller model for one
-# `step()` call, then reverts. Same env-var pattern so model IDs aren't
-# hardcoded. Default falls back to the ollama backend's small model.
-#
-#   HUMANI_DOWNGRADE_BACKEND  (optional; default: "ollama")
-#   HUMANI_DOWNGRADE_MODEL    (optional; default: DEFAULT_MODELS["ollama"])
+    return _profile_target("high_effort", "HUMANI_PREMIUM")
 
 
 def _downgrade_target() -> tuple[str, str]:
-    backend = os.environ.get("HUMANI_DOWNGRADE_BACKEND") or "ollama"
-    model = os.environ.get("HUMANI_DOWNGRADE_MODEL") or DEFAULT_MODELS.get(backend, DEFAULT_MODELS["ollama"])
-    return backend, model
+    return _profile_target("low_effort", "HUMANI_DOWNGRADE")
 
 
 SESSIONS_DIR = Path(".harness_sessions")
@@ -989,6 +963,7 @@ class _BrowseTurn:
     model: str | None
     assistant_text: str
     user_prompt: str | None
+    tool_results: list[tuple[str, str, bool]] = field(default_factory=list)
 
 
 def _collect_browse_turns(store: TranscriptStore) -> list[_BrowseTurn]:
@@ -997,8 +972,18 @@ def _collect_browse_turns(store: TranscriptStore) -> list[_BrowseTurn]:
     events = store.events()
     pending_user: str | None = None
     turns: list[_BrowseTurn] = []
+    pending_calls: dict[str, _BrowseTurn] = {}
     idx = 0
     for ev in events:
+        if ev.kind == "tool_result":
+            owner = pending_calls.pop(ev.payload.get("tool_call_id"), None)
+            if owner is not None:
+                owner.tool_results.append((
+                    str(ev.payload.get("name") or "tool"),
+                    str(ev.payload.get("content") or ""),
+                    bool(ev.payload.get("is_error")),
+                ))
+            continue
         if ev.kind != "turn":
             continue
         msg = ev.payload.get("message") or {}
@@ -1008,14 +993,32 @@ def _collect_browse_turns(store: TranscriptStore) -> list[_BrowseTurn]:
             pending_user = content
         elif role == "assistant":
             idx += 1
-            turns.append(_BrowseTurn(
+            turn = _BrowseTurn(
                 index=idx,
                 model=ev.model,
                 assistant_text=content,
                 user_prompt=pending_user,
-            ))
+            )
+            turns.append(turn)
+            for call in msg.get("tool_calls") or []:
+                call_id = call.get("id")
+                if call_id:
+                    pending_calls[call_id] = turn
             pending_user = None  # consumed
     return turns
+
+
+def _render_browse_tool_results(palette: Palette, turn: _BrowseTurn) -> str:
+    if not turn.tool_results:
+        return ""
+    lines = [palette.info("--- tool results ---")]
+    for name, content, is_error in turn.tool_results:
+        label = strip_ansi(name)
+        if is_error:
+            label += " (error)"
+        lines.append(palette.info(f"[{label}]"))
+        lines.append(strip_ansi(content).strip("\n") or "(empty)")
+    return "\n".join(lines)
 
 
 _BROWSE_HELP = (
@@ -1131,6 +1134,9 @@ def _render_browse_frame(
         out.append(palette.info("--- reply ---") + "\n")
         body = _strip_scratchpads(turn.assistant_text)
         out.append((body or "(empty)") + "\n\n")
+    tool_results = _render_browse_tool_results(palette, turn)
+    if tool_results:
+        out.append(tool_results + "\n\n")
     flags = []
     if show_scratch: flags.append("scratch")
     if show_reply: flags.append("reply")
@@ -1152,7 +1158,7 @@ def _handle_browse_raw(state: ReplState, turns: list["_BrowseTurn"]) -> None:
 
     cursor = len(turns) - 1
     show_scratch = True
-    show_reply = False
+    show_reply = True
     show_context = False
     message: str | None = None
 
@@ -1224,7 +1230,7 @@ def _handle_browse_line(state: ReplState, turns: list["_BrowseTurn"]) -> None:
     palette = state.palette
     cursor = len(turns) - 1
     show_scratch = True
-    show_reply = False
+    show_reply = True
     show_context = False
 
     print(palette.banner(f"-- reasoning browser · {len(turns)} assistant turn(s) --"))
@@ -1253,6 +1259,9 @@ def _handle_browse_line(state: ReplState, turns: list["_BrowseTurn"]) -> None:
         if show_reply:
             print(palette.info("--- reply ---"))
             print(_strip_scratchpads(turn.assistant_text) or "(empty)")
+        tool_results = _render_browse_tool_results(palette, turn)
+        if tool_results:
+            print(tool_results)
         flags = []
         if show_scratch: flags.append("scratch")
         if show_reply: flags.append("reply")
@@ -1551,7 +1560,7 @@ def build_argparser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--backend",
         choices=tuple(DEFAULT_MODELS),
-        default="anthropic",
+        help="Inference backend (defaults to the configured default profile)",
     )
     parser.add_argument("--model", default=None, help="Model ID (defaults per backend)")
     parser.add_argument("--constraints", type=Path, default=Path("evals/constraints_v1.md"))
@@ -1574,17 +1583,19 @@ def run(args: argparse.Namespace) -> None:
     palette = build_palette(color_force)
 
     repo = args.repo.resolve()
-    model = args.model or DEFAULT_MODELS[args.backend]
+    default = MODEL_PROFILES["default"]
+    backend = args.backend or default["backend"]
+    model = args.model or (DEFAULT_MODELS[backend] if args.backend else default["model"])
     session_path = args.session
     if args.resume:
         session_path = latest_session_path()
         if session_path is None:
             print(f"No sessions found in {SESSIONS_DIR}/ to resume.", file=sys.stderr)
             sys.exit(2)
-    session_path = session_path or default_session_path(args.backend)
+    session_path = session_path or default_session_path(backend)
 
     if args.interactive or args.prompt is None:
-        if args.backend == "claude-cli":
+        if backend == "claude-cli":
             print(
                 "claude-cli is a single-shot oracle; pass a prompt or use --backend anthropic.",
                 file=sys.stderr,
@@ -1593,7 +1604,7 @@ def run(args: argparse.Namespace) -> None:
         run_repl(
             repo,
             session_path,
-            args.backend,
+            backend,
             model,
             auto_approve=args.yes,
             palette=palette,
@@ -1601,7 +1612,7 @@ def run(args: argparse.Namespace) -> None:
         )
         return
 
-    if args.backend == "claude-cli":
+    if backend == "claude-cli":
         run_claude_cli_oneshot(repo, args.prompt, session_path, args.constraints)
         return
 
@@ -1609,7 +1620,7 @@ def run(args: argparse.Namespace) -> None:
         repo,
         args.prompt,
         session_path,
-        args.backend,
+        backend,
         model,
         color_force=color_force,
     )

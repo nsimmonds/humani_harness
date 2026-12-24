@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import os
 import re
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Callable
 
 from .adapters.base import ModelAdapter, OnEvent
-from .edit_ops import EDIT_TOOL_NAME, apply_substring_edit, edit_tool_spec
+from .edit_ops import EDIT_TOOL_NAME, apply_substring_edit, edit_tool_spec, resolve_in_repo
 from .memory_store import LayeredMemoryStore, Memory, MemoryStore, format_memory_id
 from .rules_loader import RulesLoader
 from .sandbox import CommandResult, CommandRunner
@@ -13,7 +15,7 @@ from .summarize import summarize_assistant_turn
 from .tool_registry import model_tool, tool_menu
 from .tool_result_store import ToolResultStore
 from .ui import strip_ansi
-from .transcript import TranscriptStore, is_memory_load_message
+from .transcript import TranscriptStore, is_memory_load_message, strip_scratchpads
 
 
 # `<<WORD`, `<< WORD`, `<<-WORD`, `<<'WORD'`, `<<"WORD"`, and the `<<<` (herestring)
@@ -266,8 +268,50 @@ class HarnessLoop:
             },
         }
 
+    @model_tool(name="ls", brief="List entries in a workspace directory.")
+    def _ls_spec(self) -> dict[str, Any]:
+        return {
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Workspace-relative directory; defaults to the root."},
+                },
+                "additionalProperties": False,
+            },
+        }
+
+    @model_tool(name="find", brief="Find workspace paths by name pattern.")
+    def _find_spec(self) -> dict[str, Any]:
+        return {
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Workspace-relative starting directory; defaults to the root."},
+                    "pattern": {"type": "string", "description": "Case-sensitive filename glob, such as *.py; defaults to *."},
+                },
+                "additionalProperties": False,
+            },
+        }
+
+    @model_tool(name="grep", brief="Search workspace text for a literal string.")
+    def _grep_spec(self) -> dict[str, Any]:
+        return {
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Case-sensitive text to match; not a regex."},
+                    "path": {"type": "string", "description": "Workspace-relative file or directory; defaults to the root."},
+                },
+                "required": ["pattern"],
+                "additionalProperties": False,
+            },
+        }
+
     def _base_tools(self) -> list[dict[str, Any]]:
-        tools = [self._run_command_spec(), self._read_file_spec(), self._git_spec()]
+        tools = [
+            self._run_command_spec(), self._read_file_spec(), self._git_spec(),
+            self._ls_spec(), self._find_spec(), self._grep_spec(),
+        ]
         if self.tool_result_store is not None:
             tools.append(self._recall_tool_result_spec())
         if self.memory_store is not None:
@@ -419,6 +463,94 @@ class HarnessLoop:
             args = ["--", *args]
         return self._run_git(["git", command, *args])
 
+    def _list_workspace(self, name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
+        allowed = {"path", "pattern"} if name == "find" else {"path"}
+        if arguments.keys() - allowed:
+            return f"Unsupported arguments for {name}.", True
+        raw_path = arguments.get("path", ".")
+        pattern = arguments.get("pattern", "*")
+        if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path:
+            return f"{name} requires a valid workspace-relative path.", True
+        if not isinstance(pattern, str) or not pattern or "/" in pattern or "\x00" in pattern:
+            return "find requires a filename glob, not a path pattern.", True
+        path = Path(raw_path)
+        if path.is_absolute():
+            return f"{name} requires a workspace-relative path.", True
+
+        def raise_walk_error(error: OSError) -> None:
+            raise error
+
+        try:
+            root = resolve_in_repo(raw_path, self.repo_root)
+            if not root.is_dir():
+                return f"Not a directory: {raw_path!r}", True
+            if name == "ls":
+                paths = sorted(root.iterdir())
+            else:
+                paths = []
+                scanned = 0
+                for directory, dirs, files in os.walk(root, onerror=raise_walk_error, followlinks=False):
+                    dirs[:] = sorted(entry for entry in dirs if entry != ".git")
+                    for entry in sorted(dirs + files):
+                        scanned += 1
+                        if scanned > 10_000:
+                            break
+                        if fnmatchcase(entry, pattern):
+                            paths.append(Path(directory) / entry)
+                            if len(paths) > 200:
+                                break
+                    if scanned > 10_000 or len(paths) > 200:
+                        break
+        except (OSError, RuntimeError, ValueError) as exc:
+            return f"{name} failed: {exc}", True
+
+        lines = []
+        for path in paths[:200]:
+            relative = path.relative_to(self.repo_root).as_posix()
+            lines.append(relative if relative.isprintable() else repr(relative))
+        if len(paths) > 200:
+            lines.append("[More than 200 results; narrow the directory or pattern.]")
+        elif name == "find" and scanned > 10_000:
+            lines.append("[Search stopped after 10,000 entries; narrow the starting directory.]")
+        return self._truncate_read("\n".join(lines) or "(no entries)", Path(raw_path)), False
+
+    def _grep_workspace(self, arguments: dict[str, Any]) -> tuple[str, bool]:
+        pattern = arguments.get("pattern")
+        raw_path = arguments.get("path", ".")
+        if arguments.keys() - {"pattern", "path"}:
+            return "Unsupported arguments for grep.", True
+        if not isinstance(pattern, str) or not pattern or len(pattern.splitlines()) != 1 or pattern.splitlines()[0] != pattern or "\x00" in pattern:
+            return "grep requires a non-empty, single-line literal pattern.", True
+        if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path or Path(raw_path).is_absolute():
+            return "grep requires a valid workspace-relative path.", True
+
+        try:
+            root = resolve_in_repo(raw_path, self.repo_root)
+            if not (root.is_file() or root.is_dir()):
+                return f"Not a file or directory: {raw_path!r}", True
+        except (OSError, RuntimeError, ValueError) as exc:
+            return f"grep failed: {exc}", True
+
+        try:
+            result = self.runner.run_argv([
+                "rg", "--no-config", "--fixed-strings", "--case-sensitive",
+                "--color=never", "--no-heading", "--with-filename", "--line-number",
+                "--max-columns=400", "--max-columns-preview",
+                "--", pattern, os.path.relpath(root, self.runner.cwd),
+            ])
+        except FileNotFoundError:
+            return "grep requires ripgrep (rg). Install it and make sure it is on PATH.", True
+        except OSError as exc:
+            return f"grep failed: {exc}", True
+
+        if result.timed_out:
+            return "grep timed out; narrow the search to a smaller directory or a file.", True
+        if result.exit_code == 1:
+            return "(no matches)", False
+        if result.exit_code != 0:
+            return self._format_command_result(result)
+        return strip_ansi(result.stdout).rstrip("\n"), False
+
     def _dispatch_tool(
         self,
         name: str,
@@ -428,6 +560,10 @@ class HarnessLoop:
     ) -> tuple[str, bool]:
         if name == "git":
             return self._dispatch_git(arguments)
+        if name in ("ls", "find"):
+            return self._list_workspace(name, arguments)
+        if name == "grep":
+            return self._grep_workspace(arguments)
 
         if name == EDIT_TOOL_NAME:
             outcome = apply_substring_edit(arguments, self.repo_root)
@@ -611,12 +747,17 @@ class HarnessLoop:
         )
 
         truncate_tr = self.tool_result_store is not None
-        for turn_idx in range(max_turns):
+        recovering = False
+        # Reserve one extra request so a silent reply on the last allowed
+        # model turn still gets a chance to produce a visible status.
+        for turn_idx in range(max_turns + 1):
+            if turn_idx == max_turns and not recovering:
+                break
             messages = self.transcript.active_messages(
                 target_provider=self.adapter.provider,
                 truncate_tool_results=truncate_tr,
             )
-            if self.adapter.should_compact(messages, self.last_input_tokens):
+            if not recovering and self.adapter.should_compact(messages, self.last_input_tokens):
                 # Strip any stale memory_load messages before compacting --
                 # the post-compaction load (appended immediately below)
                 # replaces them. Carrying them into the checkpoint would
@@ -641,7 +782,7 @@ class HarnessLoop:
                     truncate_tool_results=truncate_tr,
                 )
 
-            tools = self._base_tools() + [edit_tool_spec()]
+            tools = [] if recovering else self._base_tools() + [edit_tool_spec()]
             result = self.adapter.complete(
                 self._system_prompt(tools), messages, tools, on_event=self.on_event
             )
@@ -654,7 +795,7 @@ class HarnessLoop:
                         "role": "assistant",
                         "content": result.text,
                         "reasoning": result.reasoning,
-                        "tool_calls": [tc.__dict__ for tc in result.tool_calls],
+                        "tool_calls": [] if recovering else [tc.__dict__ for tc in result.tool_calls],
                     }
                 },
                 provider=self.adapter.provider,
@@ -678,8 +819,24 @@ class HarnessLoop:
                 # Summarization is best-effort; never let it break the loop.
                 pass
 
-            if not result.tool_calls:
-                return result.text
+            if recovering or not result.tool_calls:
+                if strip_ansi(strip_scratchpads(result.text)).strip():
+                    return result.text
+                if recovering:
+                    notice = "The model ended without a visible reply."
+                    if self.on_event is not None:
+                        self.on_event({"kind": "text", "delta": notice})
+                        self.on_event({"kind": "turn_end"})
+                    return notice
+                self.transcript.append(
+                    "turn",
+                    {
+                        "status_recovery": True,
+                        "message": {"role": "user", "content": "status"},
+                    },
+                )
+                recovering = True
+                continue
 
             for tc in result.tool_calls:
                 # Every tool_use MUST be followed by a tool_result on disk --

@@ -20,3 +20,6 @@ humani = "harness.app:_console_main"
 # cli.py is the historical shim; harness/ is the real package. We only need
 # to package `harness` (the `humani` entry point calls into it directly).
 packages = ["harness", "harness.adapters"]
+
+[tool.setuptools.package-data]
+harness = ["models.toml"]

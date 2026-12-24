@@ -1,0 +1,14 @@
+[profiles]
+low_effort = { backend = "ollama", model = "qwen3:8b" }
+high_effort = { backend = "anthropic", model = "claude-opus-4-7" }
+default = { backend = "anthropic", model = "claude-opus-4-7" }
+
+# Used when a backend is selected explicitly without a model.
+[backends]
+gemini = "gemini-helium"
+anthropic = "claude-opus-4-7"
+openai = "gpt-6.2-sol"
+vercel = "anthropic/claude-opus-4.7"
+ollama = "qwen3:8b"
+mock = "mock-1"
+claude-cli = "claude-cli"
