@@ -55,9 +55,9 @@ class PeriodicHelpTips(unittest.TestCase):
             progress=None,
             loop=SimpleNamespace(step=mock.Mock(return_value="ok")),
         )
-        command = app_mod._SlashCommand("Example command.", "handle_help")
+        command = app_mod.slash_commands.SlashCommand("Example command.", "handle_help")
         with (
-            mock.patch.object(app_mod, "_SLASH_COMMANDS", {"/example": command}),
+            mock.patch.object(app_mod.slash_commands, "SLASH_COMMANDS", {"/example": command}),
             mock.patch.object(app_mod, "_model_tool_help", return_value="Available tools:\n- example_tool: Example tool."),
             mock.patch.object(app_mod, "CtrlBPoller"),
             mock.patch.object(app_mod, "handle_help") as help_handler,

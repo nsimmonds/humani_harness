@@ -7,13 +7,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .adapters.base import ModelAdapter, OnEvent
-from .edit_ops import EDIT_TOOL_NAME, apply_substring_edit, edit_tool_spec, resolve_in_repo
+from .edit_ops import apply_substring_edit, resolve_in_repo
 from .memory_store import LayeredMemoryStore, Memory, MemoryStore, format_memory_id
 from .repo_grep import dispatch_repo_grep
 from .rules_loader import RulesLoader
 from .sandbox import CommandResult, CommandRunner
 from .summarize import summarize_assistant_turn
-from .tool_registry import model_tool, tool_menu
+from .model_tools import EDIT_TOOL_NAME, build_model_tools, tool_menu
 from .tool_result_store import ToolResultStore
 from .ui import strip_ansi
 from .transcript import (
@@ -177,184 +177,12 @@ class HarnessLoop:
             return ("repo", "user")
         return (getattr(store, "scope_label", "user"),)
 
-    @model_tool(name="run_command", brief="Run a shell command in the workspace.")
-    def _run_command_spec(self) -> dict[str, Any]:
-        return {
-            "parameters": {
-                "type": "object",
-                "properties": {"command": {"type": "string"}},
-                "required": ["command"],
-            },
-        }
-
-    @model_tool(name="read_file", brief="Read a file or line range.")
-    def _read_file_spec(self) -> dict[str, Any]:
-        return {
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "UTF-8 file relative to the workspace root."},
-                    "start_line": {"type": "integer", "description": "First line to read, 1-indexed and inclusive."},
-                    "end_line": {"type": "integer", "description": "Last line to read, 1-indexed and inclusive."},
-                },
-                "required": ["path"],
-            },
-        }
-
-    @model_tool(name="recall_tool_result", brief="Retrieve a truncated tool result.")
-    def _recall_tool_result_spec(self) -> dict[str, Any]:
-        return {
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "tool_id": {"type": "string", "description": "ID of the original tool call."},
-                },
-                "required": ["tool_id"],
-            },
-        }
-
-    @model_tool(name="remember", brief="Save a fact across sessions with user approval.")
-    def _remember_spec(self) -> dict[str, Any]:
-        scopes = self._memory_write_scopes()
-        properties: dict[str, Any] = {
-            "body": {"type": "string", "description": "Full text of the fact to save."},
-            "hints": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "Short lowercase recall labels. Omit for always-on facts.",
-            },
-        }
-        if len(scopes) > 1:
-            properties["scope"] = {
-                "type": "string",
-                "enum": list(scopes),
-                "description": "Defaults to repo. Use user for facts that cross projects.",
-            }
-        return {
-            "parameters": {
-                "type": "object",
-                "properties": properties,
-                "required": ["body"],
-            },
-        }
-
-    @model_tool(name="recall", brief="Find saved facts by hint.")
-    def _recall_spec(self) -> dict[str, Any]:
-        return {
-            "parameters": {
-                "type": "object",
-                "properties": {"hints": {"type": "array", "items": {"type": "string"}}},
-                "required": ["hints"],
-            },
-        }
-
-    @model_tool(name="git", brief="Inspect changes, stage paths, commit, or push.")
-    def _git_spec(self) -> dict[str, Any]:
-        return {
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string", "enum": ["status", "diff", "add", "commit", "push"]},
-                    "args": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": (
-                            'Optional arguments. Commit: ["-m", "message"]. Push: none. '
-                            'Status: --short, --branch, --porcelain. '
-                            'Diff: --staged, --cached, --stat, --name-only, --name-status, --check. '
-                            'Add: explicit workspace-relative paths, no flags or globs.'
-                        ),
-                    },
-                },
-                "required": ["command"],
-                "additionalProperties": False,
-            },
-        }
-
-    @model_tool(name="ls", brief="List entries in a workspace directory.")
-    def _ls_spec(self) -> dict[str, Any]:
-        return {
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Workspace-relative directory; defaults to the root."},
-                },
-                "additionalProperties": False,
-            },
-        }
-
-    @model_tool(name="find", brief="Find workspace paths by name pattern.")
-    def _find_spec(self) -> dict[str, Any]:
-        return {
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Workspace-relative starting directory; defaults to the root."},
-                    "pattern": {"type": "string", "description": "Case-sensitive filename glob, such as *.py; defaults to *."},
-                },
-                "additionalProperties": False,
-            },
-        }
-
-    @model_tool(name="grep", brief="Search workspace text for a literal string.")
-    def _grep_spec(self) -> dict[str, Any]:
-        return {
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "pattern": {"type": "string", "description": "Case-sensitive text to match; not a regex."},
-                    "path": {"type": "string", "description": "Workspace-relative file or directory; defaults to the root."},
-                },
-                "required": ["pattern"],
-                "additionalProperties": False,
-            },
-        }
-
-    @model_tool(name="repo_grep", brief="Search workspace text for a literal string; store matches and return a search ID and file counts. Narrow the search if complete is false.")
-    def _repo_grep_spec(self) -> dict[str, Any]:
-        return {
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "pattern": {"type": "string", "description": "Case-sensitive single-line literal string; not a regex."},
-                    "path": {"type": "string", "description": "Workspace-relative file or directory; defaults to the root."},
-                },
-                "required": ["pattern"],
-                "additionalProperties": False,
-            },
-        }
-
-    @model_tool(name="grep_results", brief="Retrieve a bounded page from repo_grep by search ID; use match line numbers for targeted read_file calls.")
-    def _grep_results_spec(self) -> dict[str, Any]:
-        return {
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "search_id": {"type": "string", "description": "ID returned by repo_grep."},
-                    "path": {"type": "string", "description": "Optional exact workspace-relative file from the search."},
-                    "offset": {"type": "integer", "minimum": 0, "description": "Use next_offset from the previous page; defaults to 0."},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum rows; defaults to 20. A page may contain fewer to stay within the context budget."},
-                },
-                "required": ["search_id"],
-                "additionalProperties": False,
-            },
-        }
-
-    def _base_tools(self) -> list[dict[str, Any]]:
-        tools = [
-            self._run_command_spec(), self._read_file_spec(), self._git_spec(),
-            self._ls_spec(), self._find_spec(), self._grep_spec(),
-            self._repo_grep_spec(), self._grep_results_spec(),
-        ]
-        if self.tool_result_store is not None:
-            tools.append(self._recall_tool_result_spec())
-        if self.memory_store is not None:
-            tools.extend([self._remember_spec(), self._recall_spec()])
-        return tools
-
     def model_tools(self) -> list[dict[str, Any]]:
         """Return the model tools enabled for this session."""
-        return self._base_tools() + [edit_tool_spec()]
+        return build_model_tools(
+            recall_results=self.tool_result_store is not None,
+            memory_scopes=self._memory_write_scopes() if self.memory_store is not None else None,
+        )
 
     def _system_prompt(self, tools: list[dict[str, Any]] | None = None) -> str:
         prompt_path = Path(__file__).resolve().parents[1] / "SYSTEM_PROMPT.md"

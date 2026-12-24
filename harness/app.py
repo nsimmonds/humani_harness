@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from . import reloader
+from . import reloader, slash_commands
 from . import approvals as approvals_mod
 from .adapters.claude_cli_oracle import ClaudeCLIOracle
 from .core_loop import HarnessLoop
@@ -38,7 +38,7 @@ from .repl_input import backend_name, enable_line_editing, wrap_for_readline
 from .rules_loader import RulesLoader
 from .sandbox import CommandRunner
 from .subagent import SubagentResult, spawn_subagent
-from .tool_registry import tool_menu
+from .model_tools import tool_menu
 from .tool_result_store import ToolResultStore, default_store_path as default_tool_result_store_path
 from .transcript import TranscriptStore, fork_transcript
 from .ui import Palette, strip_ansi, supports_color
@@ -298,32 +298,6 @@ _CONTINUE = "continue"
 _BREAK = "break"
 
 
-@dataclass(frozen=True)
-class _SlashCommand:
-    summary: str
-    handler: str | None = None  # None exits the REPL.
-    usage: str = ""
-    full_line: bool = False
-    background: bool = False
-
-
-_EXIT_COMMAND = _SlashCommand("Exit the REPL (also quit or exit).")
-_SLASH_COMMANDS = {
-    "/help": _SlashCommand("Show this help.", "handle_help"),
-    "/session": _SlashCommand("Show the active session.", "handle_session"),
-    "/reload": _SlashCommand("Reload the harness.", "handle_reload"),
-    "/model": _SlashCommand("Show or switch the active model.", "handle_model_switch", "[backend] [model]", full_line=True),
-    "/fork": _SlashCommand("Branch the transcript.", "handle_fork", "[event_id]", full_line=True),
-    "/reveal": _SlashCommand("Show recorded scratchpads.", "handle_reveal", "[N|all]", full_line=True),
-    "/browse": _SlashCommand("Browse turns and tool results.", "handle_browse"),
-    "/subagent": _SlashCommand("Run a read-only subagent.", "handle_subagent", "[??]<prompt>"),
-    "/subagent-start": _SlashCommand("Start a read-only subagent in the background.", "handle_subagent", "[??]<prompt>", background=True),
-    "/subagent-collect": _SlashCommand("Collect a background subagent result.", "handle_subagent_collect", "<job_id>"),
-    "/quit": _EXIT_COMMAND,
-    "/exit": _EXIT_COMMAND,
-}
-
-
 def dispatch_repl_command(state: ReplState, line: str) -> str:
     """Route one REPL input line to a handler. Returns 'continue' or 'break'.
 
@@ -354,7 +328,7 @@ def dispatch_repl_command(state: ReplState, line: str) -> str:
         _self.handle_shell(state, line[1:].strip())
     else:
         parts = line.split(maxsplit=1)
-        command = _SLASH_COMMANDS.get(parts[0]) if parts else None
+        command = slash_commands.SLASH_COMMANDS.get(parts[0]) if parts else None
         if command is None or (len(parts) > 1 and not command.usage):
             _self.handle_prompt(state, line)
         elif command.handler is None:
@@ -402,7 +376,7 @@ def handle_shell(state: ReplState, cmd: str) -> None:
 def _slash_help_entries() -> list[tuple[str, str]]:
     return [
         (f"{name} {command.usage}".rstrip(), command.summary)
-        for name, command in _SLASH_COMMANDS.items()
+        for name, command in slash_commands.SLASH_COMMANDS.items()
     ]
 
 

@@ -5,32 +5,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from .tool_registry import model_tool
-
-
-EDIT_TOOL_NAME = "edit_file"
-
-
-@model_tool(
-    name=EDIT_TOOL_NAME,
-    brief="Create a workspace file or replace text in one.",
-)
-def edit_tool_spec() -> dict[str, Any]:
-    return {
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "UTF-8 file relative to the workspace root."},
-                "old_string": {
-                    "type": "string",
-                    "description": "Unique exact text to replace. Use an empty string to create a new file (parent directory must exist).",
-                },
-                "new_string": {"type": "string"},
-            },
-            "required": ["path", "old_string", "new_string"],
-        },
-    }
-
 
 @dataclass
 class EditOutcome:
