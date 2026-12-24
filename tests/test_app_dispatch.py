@@ -140,7 +140,7 @@ class HandleRevealReadsTranscript(unittest.TestCase):
             buf = io.StringIO()
             with mock.patch("sys.stdout", buf):
                 app_mod.handle_reveal(s)
-            self.assertIn("no <scratchpad>", buf.getvalue())
+            self.assertIn("no <scratchpad>", buf.getvalue().lower())
 
     def test_reveal_says_so_before_any_assistant_turn(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
