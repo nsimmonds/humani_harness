@@ -154,14 +154,25 @@ previous adapter intact rather than wedging the session.
 Humani can list directories (`ls`), find paths by filename glob (`find`), and search file contents (`grep`) without using the shell. The `grep` tool requires [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) on your `PATH`. It searches for a case-sensitive literal string and follows ripgrep’s default ignore rules when searching directories. The native `git` tool supports status, diff, staging explicit paths, committing staged changes, and pushing.
 
 For large searches, `repo_grep(pattern, path)` uses the same literal ripgrep
-search but persists the complete set of matching lines in a session-scoped
+search but persists matching lines in a session-scoped
 SQLite database (`<session>.jsonl.grep.db`, beside the transcript). Its output
 is a search ID, total match/file counts, and a bounded preview of the files.
 `grep_results(search_id, path, offset, limit)` retrieves small pages of matches
 with workspace-relative paths and line numbers; the optional path filters to
 a single file. Follow `next_offset` until it is null, and use `read_file` for
 surrounding lines. Long matching lines are stored in full but previewed in
-the page. Neither tool needs shell approval. Results are snapshots, so rerun
+the page around the first match. Neither tool needs shell approval.
+
+Searches capture at most 8 MiB of raw ripgrep output and retain up to 10,000
+matching lines or 2 MiB of logical row data, whichever comes first. Capped
+searches report `complete: false` and a `cap_reason`; counts then describe
+only the retained matches. Narrow the search to recover the rest. Each session
+keeps its eight most recent search snapshots and reuses freed SQLite pages;
+the database has a 64 MiB maximum page budget. If a path itself is too large
+for a result page, its preview is flagged as `path_truncated` and the full
+path remains in the database under the returned match ordinal.
+
+Results are snapshots, so rerun
 the search after relevant workspace edits. The database survives /reload and
 /resume, but is not copied by /fork.
 

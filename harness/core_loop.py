@@ -308,7 +308,7 @@ class HarnessLoop:
             },
         }
 
-    @model_tool(name="repo_grep", brief="Search workspace text for a literal string; store all matches and return a search ID and file counts.")
+    @model_tool(name="repo_grep", brief="Search workspace text for a literal string; store matches and return a search ID and file counts. Narrow the search if complete is false.")
     def _repo_grep_spec(self) -> dict[str, Any]:
         return {
             "parameters": {

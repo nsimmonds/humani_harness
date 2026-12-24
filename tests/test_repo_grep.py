@@ -53,7 +53,7 @@ class RepoGrepTest(unittest.TestCase):
     def _call(self, loop: HarnessLoop, name: str, **arguments) -> dict:
         result, is_error = loop._dispatch_tool(name, arguments)
         self.assertFalse(is_error, result)
-        self.assertLessEqual(len(result), 2048, result)
+        self.assertLessEqual(len(result), 1800, result)
         return json.loads(result)
 
     def _error(self, loop: HarnessLoop, name: str, **arguments) -> None:
@@ -66,6 +66,8 @@ class RepoGrepTest(unittest.TestCase):
         self._write("tests/other.py", "a.b\n")
         loop = self._loop()
         summary = self._call(loop, "repo_grep", pattern="a.b", path="src")
+        self.assertIs(summary["complete"], True)
+        self.assertIsNone(summary["cap_reason"])
         self.assertEqual(summary["match_count"], 3)  # matching lines, not occurrences
         self.assertEqual(summary["file_count"], 2)
         self.assertEqual(
@@ -75,6 +77,8 @@ class RepoGrepTest(unittest.TestCase):
         search_id = summary["search_id"]
         page = self._call(loop, "grep_results", search_id=search_id, limit=1)
         self.assertEqual(page["search_id"], search_id)
+        self.assertIs(page["complete"], True)
+        self.assertIsNone(page["cap_reason"])
         self.assertEqual(page["match_count"], 3)
         self.assertEqual(len(page["results"]), 1)
         all_rows = list(page["results"])
@@ -158,7 +162,7 @@ class RepoGrepTest(unittest.TestCase):
         self.assertEqual(row["path"], "long.txt")
         self.assertEqual(row["line"], 2)
         self.assertTrue(row["text_truncated"])
-        self.assertNotIn("needle_beyond_preview", row["text"])
+        self.assertIn("needle_beyond_preview", row["text"])
         with closing(sqlite3.connect(self.session.with_suffix(".jsonl.grep.db"))) as db:
             stored = db.execute(
                 "SELECT text FROM matches WHERE search_id = ?", (summary["search_id"],),
@@ -189,6 +193,74 @@ class RepoGrepTest(unittest.TestCase):
         result = self._call(loop, "grep_results", search_id=summary["search_id"])
         self.assertEqual(result["results"][0]["path"], "-")
         self.assertEqual(result["results"][0]["text"], "needle in dash file")
+
+    def test_search_caps_persist_matching_prefix_and_report_incomplete(self) -> None:
+        self._write("long.txt", "\n".join(f"needle {i:04d} " + "x" * 80 for i in range(1, 31)) + "\n")
+        loop = self._loop()
+        for cap_name, cap in (
+            ("_MAX_MATCHES", 3),
+            ("_MAX_STORED_BYTES", 480),
+            ("_MAX_RAW_BYTES", 1400),
+        ):
+            with self.subTest(cap_name=cap_name), mock.patch(f"harness.repo_grep.{cap_name}", cap):
+                summary = self._call(loop, "repo_grep", pattern="needle", path="long.txt")
+                self.assertIs(summary["complete"], False)
+                self.assertIsInstance(summary["cap_reason"], str)
+                self.assertTrue(summary["cap_reason"])
+                total = summary["match_count"]
+                self.assertGreater(total, 0)
+                self.assertLess(total, 30)
+                if cap_name == "_MAX_MATCHES":
+                    self.assertEqual(total, cap)
+                offset = 0
+                rows = []
+                while offset is not None:
+                    page = self._call(loop, "grep_results", search_id=summary["search_id"], offset=offset)
+                    self.assertIs(page["complete"], False)
+                    self.assertEqual(page["cap_reason"], summary["cap_reason"])
+                    self.assertEqual(page["match_count"], total)
+                    self.assertTrue(page["results"])
+                    rows.extend(page["results"])
+                    self.assertTrue(page["next_offset"] is None or page["next_offset"] > offset)
+                    offset = page["next_offset"]
+                self.assertEqual([r["line"] for r in rows], list(range(1, total + 1)))
+        summary = self._call(loop, "repo_grep", pattern="needle", path="long.txt")
+        self.assertIs(summary["complete"], True)
+        self.assertIsNone(summary["cap_reason"])
+        self.assertEqual(summary["match_count"], 30)
+
+    def test_search_retention_evicts_oldest_and_their_rows(self) -> None:
+        self._write("source.txt", "needle\nother\nthird\n")
+        loop = self._loop()
+        with mock.patch("harness.repo_grep._MAX_SEARCHES", 2):
+            search_ids = [self._call(loop, "repo_grep", pattern=pattern)["search_id"]
+                          for pattern in ("needle", "other", "third")]
+        self._error(loop, "grep_results", search_id=search_ids[0])
+        for search_id in search_ids[1:]:
+            page = self._call(loop, "grep_results", search_id=search_id)
+            self.assertEqual(page["match_count"], 1)
+        with closing(sqlite3.connect(self.session.with_suffix(".jsonl.grep.db"))) as db:
+            ids = {row[0] for row in db.execute("SELECT search_id FROM searches")}
+            row_ids = {row[0] for row in db.execute("SELECT search_id FROM matches")}
+        self.assertEqual(ids, set(search_ids[1:]))
+        self.assertEqual(row_ids, ids)
+
+    def test_oversized_nested_path_keeps_valid_page_and_pagination_progress(self) -> None:
+        path = "/".join(["nested" + str(i) + "n" * 195 for i in range(11)] + ["target.txt"])
+        self.assertGreater(len(path), 2000)
+        self._write(path, "needle once\nneedle again\n")
+        loop = self._loop()
+        summary = self._call(loop, "repo_grep", pattern="needle", path=path)
+        self.assertEqual(summary["match_count"], 2)
+        page = self._call(loop, "grep_results", search_id=summary["search_id"], limit=1)
+        self.assertEqual(page["results"][0]["line"], 1)
+        self.assertIs(page["results"][0]["path_truncated"], True)
+        self.assertLess(len(page["results"][0]["path"]), len(path))
+        self.assertEqual(page["next_offset"], 1)
+        page = self._call(loop, "grep_results", search_id=summary["search_id"], offset=1, limit=1)
+        self.assertEqual(page["results"][0]["line"], 2)
+        self.assertIs(page["results"][0]["path_truncated"], True)
+        self.assertIsNone(page["next_offset"])
 
     def test_rejects_unsafe_paths_and_invalid_arguments(self) -> None:
         self._write("target.txt", "needle\n")

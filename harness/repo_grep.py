@@ -5,10 +5,10 @@ import base64
 import json
 import sqlite3
 import subprocess
-import tempfile
 import uuid
 from contextlib import closing
 from pathlib import Path
+from threading import Event, Thread, Timer
 from typing import Any
 
 from .edit_ops import resolve_in_repo
@@ -17,16 +17,95 @@ from .edit_ops import resolve_in_repo
 # Leave space below the transcript's 2 Ki-character tool-result preview.
 _PAGE_CHARS = 1800
 _LINE_PREVIEW_CHARS = 300
+_MAX_RAW_BYTES = 8 * 1024 * 1024
+_MAX_STORED_BYTES = 2 * 1024 * 1024
+_MAX_MATCHES = 10_000
+_MAX_SEARCHES = 8
+_MAX_DB_BYTES = 64 * 1024 * 1024
 
 
 def _json(value: dict[str, Any]) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def _rg_text(value: dict[str, str]) -> str:
+def _rg_bytes(value: dict[str, str]) -> bytes:
     if "text" in value:
-        return value["text"]
-    return base64.b64decode(value["bytes"]).decode("utf-8", errors="replace")
+        return value["text"].encode("utf-8")
+    return base64.b64decode(value["bytes"])
+
+
+def _rg_text(value: dict[str, str]) -> str:
+    return _rg_bytes(value).decode("utf-8", errors="replace")
+
+
+def _capture_search(repo: Path, pattern: str, relative: str, timeout: int) -> tuple[bytes, bool]:
+    """Read at most the raw byte budget; kill rg on overflow or timeout.
+
+    Drain stderr separately to avoid deadlocking on a full pipe, retaining
+    only a short diagnostic. No raw output is spooled to disk.
+    """
+    with subprocess.Popen(
+        ["rg", "--no-config", "--fixed-strings", "--case-sensitive",
+         "--json", "--", pattern, "./" + relative],
+        cwd=repo, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as proc:
+        assert proc.stdout is not None and proc.stderr is not None
+        diagnostic = bytearray()
+
+        def drain_stderr() -> None:
+            while chunk := proc.stderr.read(8192):
+                diagnostic.extend(chunk[:max(0, 600 - len(diagnostic))])
+
+        def kill() -> None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+
+        expired = Event()
+
+        def expire() -> None:
+            expired.set()
+            kill()
+
+        stderr_reader = Thread(target=drain_stderr, daemon=True)
+        timer = Timer(timeout, expire)
+        timer.daemon = True
+        stderr_reader.start()
+        timer.start()
+        capped = False
+        try:
+            raw = proc.stdout.read(_MAX_RAW_BYTES + 1)
+            capped = len(raw) > _MAX_RAW_BYTES
+            if capped:
+                kill()
+            proc.wait()
+        finally:
+            timer.cancel()
+            if proc.poll() is None:
+                kill()
+                proc.wait()
+            stderr_reader.join()
+        if expired.is_set():
+            raise subprocess.TimeoutExpired("rg", timeout)
+        if not capped and proc.returncode not in (0, 1):
+            raise ValueError(f"ripgrep exited {proc.returncode}: "
+                             f"{diagnostic.decode('utf-8', errors='replace')}")
+        if capped:
+            # Discard the final partial JSON record; all earlier ones are complete.
+            raw = raw[:_MAX_RAW_BYTES].rpartition(b"\n")[0]
+        return raw, capped
+
+
+def _line_preview(entry: dict[str, Any], text: str, match_start: int, size: int) -> None:
+    if len(text) <= size:
+        entry["text"] = text
+        return
+    start = max(0, min(match_start - size // 3, len(text) - size))
+    entry["text"] = text[start:start + size]
+    entry["text_start_column"] = start + 1
+    entry["text_truncated"] = True
 
 
 def _relative_path(value: Any) -> Path:
@@ -46,12 +125,15 @@ class RepoGrepStore:
         self._conn = sqlite3.connect(path)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
+        page_size = self._conn.execute("PRAGMA page_size").fetchone()[0]
+        self._conn.execute(f"PRAGMA max_page_count = {_MAX_DB_BYTES // page_size}")
         self._conn.executescript("""
             CREATE TABLE IF NOT EXISTS searches (
                 search_id TEXT PRIMARY KEY,
                 pattern TEXT NOT NULL,
                 path TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                cap_reason TEXT
             );
             CREATE TABLE IF NOT EXISTS matches (
                 search_id TEXT NOT NULL REFERENCES searches(search_id),
@@ -59,11 +141,20 @@ class RepoGrepStore:
                 path TEXT NOT NULL,
                 line INTEGER NOT NULL,
                 text TEXT NOT NULL,
+                match_start INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (search_id, ordinal)
             );
             CREATE INDEX IF NOT EXISTS matches_by_path
                 ON matches (search_id, path, ordinal);
         """)
+        # Only needed for sessions created with the original PR implementation.
+        for table, column, definition in (
+            ("searches", "cap_reason", "TEXT"),
+            ("matches", "match_start", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if column not in {row["name"] for row in self._conn.execute(f"PRAGMA table_info({table})")}:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        self._conn.commit()
 
     def close(self) -> None:
         self._conn.close()
@@ -75,43 +166,56 @@ class RepoGrepStore:
         relative = target.relative_to(repo).as_posix()
         search_id = uuid.uuid4().hex[:12]
 
-        # Spool raw rg JSON rather than retaining a large buffer in RAM or
-        # passing through CommandRunner's intentionally truncated stdout.
-        with tempfile.TemporaryFile() as output:
-            proc = subprocess.run(
-                ["rg", "--no-config", "--fixed-strings", "--case-sensitive",
-                 "--json", "--", pattern, "./" + relative],
-                cwd=repo, stdin=subprocess.DEVNULL, stdout=output,
-                stderr=subprocess.PIPE, timeout=timeout,
+        raw, capped = _capture_search(repo, pattern, relative, timeout)
+        cap_reason = "raw_limit" if capped else None
+        with self._conn:
+            # Evict old snapshots in the same transaction so a failed search
+            # doesn't lose previous results. SQLite reuses their freed pages.
+            stale = self._conn.execute(
+                "SELECT search_id FROM searches ORDER BY rowid DESC LIMIT -1 OFFSET ?",
+                (_MAX_SEARCHES - 1,),
+            ).fetchall()
+            self._conn.executemany("DELETE FROM matches WHERE search_id = ?", stale)
+            self._conn.executemany("DELETE FROM searches WHERE search_id = ?", stale)
+            self._conn.execute(
+                "INSERT INTO searches (search_id, pattern, path) VALUES (?, ?, ?)",
+                (search_id, pattern, relative),
             )
-            if proc.returncode not in (0, 1):
-                detail = proc.stderr.decode("utf-8", errors="replace")[:600]
-                raise ValueError(f"ripgrep exited {proc.returncode}: {detail}")
-            output.seek(0)
-            with self._conn:
+            ordinal = stored_bytes = 0
+            for line in raw.split(b"\n"):
+                if not line:
+                    continue
+                event = json.loads(line)
+                if event["type"] != "match":
+                    continue
+                data = event["data"]
+                match_path = Path(_rg_text(data["path"])).as_posix()
+                line_bytes = _rg_bytes(data["lines"])
+                text = line_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
+                # Charge both stored strings plus a fixed allowance for row metadata.
+                size = len(match_path.encode("utf-8")) + len(text.encode("utf-8")) + 64
+                if ordinal >= _MAX_MATCHES or stored_bytes + size > _MAX_STORED_BYTES:
+                    cap_reason = "match_limit" if ordinal >= _MAX_MATCHES else "storage_limit"
+                    break
+                submatches = data.get("submatches") or []
+                byte_start = submatches[0]["start"] if submatches else 0
+                match_start = len(line_bytes[:byte_start].decode("utf-8", errors="replace"))
                 self._conn.execute(
-                    "INSERT INTO searches (search_id, pattern, path) VALUES (?, ?, ?)",
-                    (search_id, pattern, relative),
+                    "INSERT INTO matches (search_id, ordinal, path, line, text, match_start) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (search_id, ordinal, match_path, data["line_number"], text, match_start),
                 )
-                ordinal = 0
-                for raw in output:
-                    event = json.loads(raw)
-                    if event["type"] != "match":
-                        continue
-                    data = event["data"]
-                    match_path = Path(_rg_text(data["path"])).as_posix()
-                    self._conn.execute(
-                        "INSERT INTO matches VALUES (?, ?, ?, ?, ?)",
-                        (search_id, ordinal, match_path, data["line_number"],
-                         _rg_text(data["lines"]).rstrip("\r\n")),
-                    )
-                    ordinal += 1
+                stored_bytes += size
+                ordinal += 1
+            self._conn.execute("UPDATE searches SET cap_reason = ? WHERE search_id = ?",
+                               (cap_reason, search_id))
 
         total, file_count = self._conn.execute(
             "SELECT COUNT(*), COUNT(DISTINCT path) FROM matches WHERE search_id = ?",
             (search_id,),
         ).fetchone()
-        result = {"search_id": search_id, "match_count": total,
+        result = {"search_id": search_id, "complete": cap_reason is None,
+                  "cap_reason": cap_reason, "match_count": total,
                   "file_count": file_count, "files": [], "files_truncated": False}
         files = self._conn.execute(
             "SELECT path, COUNT(*) AS match_count FROM matches WHERE search_id = ? "
@@ -126,10 +230,11 @@ class RepoGrepStore:
         return _json(result)
 
     def page(self, search_id: str, *, path: str | None, offset: int, limit: int) -> str:
-        if not self._conn.execute(
-            "SELECT 1 FROM searches WHERE search_id = ?", (search_id,),
-        ).fetchone():
-            raise ValueError(f"Unknown search ID: {search_id}")
+        search = self._conn.execute(
+            "SELECT cap_reason FROM searches WHERE search_id = ?", (search_id,),
+        ).fetchone()
+        if search is None:
+            raise ValueError(f"Unknown or expired search ID: {search_id}; rerun repo_grep")
         where = "search_id = ?"
         params: list[Any] = [search_id]
         if path is not None:
@@ -138,30 +243,38 @@ class RepoGrepStore:
         total = self._conn.execute(
             f"SELECT COUNT(*) FROM matches WHERE {where}", params,
         ).fetchone()[0]
-        result = {"search_id": search_id, "match_count": total,
+        result = {"search_id": search_id, "complete": search["cap_reason"] is None,
+                  "cap_reason": search["cap_reason"], "match_count": total,
                   "results": [], "next_offset": None}
         rows = self._conn.execute(
-            f"SELECT path, line, text FROM matches WHERE {where} "
+            f"SELECT path, line, text, match_start, ordinal FROM matches WHERE {where} "
             "ORDER BY ordinal LIMIT ? OFFSET ?", [*params, limit, offset],
         )
         for row in rows:
-            entry = dict(row)
-            if len(entry["text"]) > _LINE_PREVIEW_CHARS:
-                entry["text"] = entry["text"][:_LINE_PREVIEW_CHARS]
-                entry["text_truncated"] = True
+            entry = {"path": row["path"], "line": row["line"]}
+            size = _LINE_PREVIEW_CHARS
+            _line_preview(entry, row["text"], row["match_start"], size)
             result["results"].append(entry)
+            end = offset + len(result["results"])
+            result["next_offset"] = end if end < total else None
             if len(_json(result)) > _PAGE_CHARS:
                 if len(result["results"]) > 1:
                     result["results"].pop()
+                    result["next_offset"] = end - 1
                     break
-                # JSON escaping can expand even a short line considerably.
-                # Shrink only its preview, never the stored line or path.
-                while entry["text"] and len(_json(result)) > _PAGE_CHARS:
-                    entry["text"] = entry["text"][:len(entry["text"]) // 2]
-                    entry["text_truncated"] = True
-        end = offset + len(result["results"])
-        result["next_offset"] = end if end < total else None
-        return _json(result)
+                # Fit an oversized first row, including JSON escaping and
+                # next_offset; retain the full row in SQLite. Always advance.
+                while size and len(_json(result)) > _PAGE_CHARS:
+                    size //= 2
+                    _line_preview(entry, row["text"], row["match_start"], size)
+                while entry["path"] and len(_json(result)) > _PAGE_CHARS:
+                    entry["path"] = entry["path"][:len(entry["path"]) // 2]
+                    entry["path_truncated"] = True
+                    entry["match_ordinal"] = row["ordinal"]
+        rendered = _json(result)
+        if len(rendered) > _PAGE_CHARS:
+            raise ValueError("result metadata exceeds page budget")
+        return rendered
 
 
 def dispatch_repo_grep(
