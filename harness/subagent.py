@@ -114,17 +114,32 @@ def spawn_subagent(
             messages = [message]
             read_tools = _read_tools() if root is not None else []
             for round_index in range(_MAX_READ_ROUNDS + 1):
-                tools = read_tools if round_index < _MAX_READ_ROUNDS else []
+                final_report = round_index == _MAX_READ_ROUNDS
+                tools = [] if final_report else read_tools
+                if final_report:
+                    reminder = {
+                        "role": "user",
+                        "content": (
+                            "The workspace read budget is exhausted. No more tools are available. "
+                            "Report your findings to the parent agent now, using the files already read. "
+                            "Say what you could not verify. Do not request another tool call."
+                        ),
+                    }
+                    messages.append(reminder)
+                    child.append("turn", {"message": reminder}, **provenance)
                 turn = adapter.complete(system_prompt, messages, tools)
                 result.input_tokens += turn.input_tokens
                 result.output_tokens += turn.output_tokens
                 reply = {"role": "assistant", "content": turn.text}
+                if final_report and (
+                    turn.tool_calls or not turn.text.strip() or "<tool_call>" in turn.text.lower()
+                ):
+                    child.append("turn", {"message": reply}, **provenance)
+                    raise RuntimeError("Subagent read budget exhausted without a final report")
                 if root is None or not turn.tool_calls:
                     result.text = turn.text
                     child.append("turn", {"message": reply}, **provenance)
                     break
-                if not tools:
-                    raise RuntimeError("Subagent read budget exhausted without a final reply")
                 if len(turn.tool_calls) > _MAX_CALLS_PER_ROUND:
                     raise RuntimeError("Subagent requested too many reads in one turn")
                 reply["tool_calls"] = [asdict(call) for call in turn.tool_calls]
