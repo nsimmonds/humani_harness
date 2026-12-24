@@ -79,6 +79,14 @@ checkout.
 | `ollama`    | `qwen3:8b`                    | none (stdlib only)         | none (optional `OLLAMA_HOST`/`OLLAMA_TOKEN`) |
 | `mock`      | `mock-1`                      | none                       | none (for tests)               |
 
+Edit [`harness/models.toml`](harness/models.toml) to change the three model profiles:
+
+- `default` selects the backend and model when you launch `humani` without `--backend`.
+- `low_effort` selects the model for a single prompt prefixed with `??`.
+- `high_effort` selects the model for a single prompt prefixed with `!!`.
+
+The `[backends]` table sets the model for an explicitly selected backend when no model ID is supplied. `--model` and an explicit model ID in `/model` override those defaults. The `HUMANI_DOWNGRADE_*` and `HUMANI_PREMIUM_*` environment variables still override the corresponding effort profiles.
+
 ### 3. Hosted providers (API keys)
 
 Install the SDK for the backend you want, export the key, and launch:
@@ -143,13 +151,20 @@ conversation state:
 Failed switches (missing SDK, bad key, unreachable Ollama) leave the
 previous adapter intact rather than wedging the session.
 
+## Native workspace tools
+
+Humani can list directories (`ls`), find paths by filename glob (`find`), and search file contents (`grep`) without using the shell. The `grep` tool requires [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) on your `PATH`. It searches for a case-sensitive literal string and follows ripgrep’s default ignore rules when searching directories. The native `git` tool supports status, diff, staging explicit paths, committing staged changes, and pushing.
+
+If the model ends a turn without a visible reply, Humani sends `status` once with tools disabled. If the retry is also silent, Humani displays a notice.
+
 ## Interactive REPL commands
 
 - `!<command>` — run a shell command in the workspace root without going through the model. Output prints to the terminal with ANSI colors passed through (the model-facing copy has them stripped), is logged as a `shell` event, and is included in the model's context on your next prompt. The REPL also sets `FORCE_COLOR=1`, `CLICOLOR_FORCE=1`, and `PY_COLORS=1` for subprocesses so well-behaved CLIs still colorize when piped. Output is captured, so interactive programs (editors, pagers) won't work.
 
 Pass `--color` / `--no-color` to force the harness UI colors on or off; without either, it enables them on a TTY and respects `NO_COLOR`.
 - `/reload` — hot-reload `harness.*` modules from disk and rebuild the loop while keeping the same session transcript
-- `/model <gemini|anthropic|mock> [model_name]` — swap adapters mid-session
+- `/model <backend> [model_name]` — swap adapters mid-session
+- `/browse` — page through assistant turns. Each turn shows its scratchpad and reply by default, followed by any recorded tool results. Use `s` or `r` to toggle the scratchpad or reply and `c` to show the preceding user prompt.
 - `/subagent <prompt>` — run an isolated child with a fresh adapter for the active session's backend and model. Prefix the prompt with `??` (for example, `/subagent ??Review this file`) to use the same downgrade settings as the main REPL: `HUMANI_DOWNGRADE_BACKEND` and `HUMANI_DOWNGRADE_MODEL`. If that backend is Ollama, it honors `OLLAMA_HOST`. The child can list directories and read text files within the workspace, but cannot run commands or edit files. It can propose edits in its reply for you to pass to the parent. The REPL prints the reply and child transcript path without adding either to the parent model's context. If the selected backend is hosted, workspace content the child reads may be sent to that provider.
 - `/subagent-start <prompt>` — run the same read-only child in the background and return a job ID. The `??` prompt prefix works here too. Up to four jobs may be outstanding, including finished jobs you haven't collected.
 - `/subagent-collect <job_id>` — print a finished job's reply and transcript path, or report that it's still running without waiting. Job IDs are local to the running REPL; quitting does not wait for unfinished jobs.
