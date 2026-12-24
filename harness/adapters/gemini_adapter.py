@@ -5,11 +5,9 @@ import os
 import random
 import time
 import uuid
-from pathlib import Path
 from typing import Any
 
-from ..edit_ops import apply_substring_edit
-from .base import EditOutcome, OnEvent, ToolCall, TurnResult
+from .base import OnEvent, ToolCall, TurnResult
 
 
 def _is_503(exc: Exception) -> bool:
@@ -56,24 +54,6 @@ class GeminiAdapter:
             client = genai.Client(api_key=api_key) if api_key else genai.Client()
         self.client = client
 
-    def edit_tool_spec(self) -> dict[str, Any]:
-        return {
-            "name": "edit_file",
-            "description": (
-                "Replace an exact substring in a UTF-8 file inside the workspace. "
-                "Include enough surrounding context to uniquely identify the target."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "old_string": {"type": "string"},
-                    "new_string": {"type": "string"},
-                },
-                "required": ["path", "old_string", "new_string"],
-            },
-        }
-
     @staticmethod
     def _extract_thought_signature(part: Any) -> str | None:
         sig = getattr(part, "thought_signature", None)
@@ -84,9 +64,6 @@ class GeminiAdapter:
             google_meta = extra.get("google") or {}
             return google_meta.get("thought_signature")
         return None
-
-    def apply_edit(self, arguments: dict[str, Any], repo_root: Path) -> EditOutcome:
-        return apply_substring_edit(arguments, repo_root, allow_whitespace_fallback=True)
 
     def should_compact(self, messages: list[dict[str, Any]], last_input_tokens: int) -> bool:
         return last_input_tokens >= int(self.context_limit * self.compact_at_ratio)

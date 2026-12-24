@@ -4,10 +4,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from harness.adapters.anthropic_adapter import AnthropicAdapter
 from harness.adapters.base import ToolCall, TurnResult
 from harness.adapters.mock_adapter import MockAdapter
 from harness.core_loop import HarnessLoop
+from harness.edit_ops import apply_substring_edit
 from harness.rules_loader import RulesLoader
 from harness.sandbox import CommandRunner
 from harness.transcript import TranscriptStore
@@ -20,8 +20,7 @@ class EvalBattery(unittest.TestCase):
             target = root / "sample.py"
             target.write_text("def greet():\n    return   'hi'\n", encoding="utf-8")
 
-            adapter = AnthropicAdapter(client=object())
-            ok = adapter.apply_edit(
+            ok = apply_substring_edit(
                 {
                     "path": "sample.py",
                     "old_string": "def greet():\n return 'hi'",
@@ -32,7 +31,7 @@ class EvalBattery(unittest.TestCase):
             self.assertTrue(ok.applied)
             self.assertEqual(ok.match_mode, "whitespace")
 
-            escaped = adapter.apply_edit(
+            escaped = apply_substring_edit(
                 {"path": "../outside.txt", "old_string": "a", "new_string": "b"},
                 root,
             )

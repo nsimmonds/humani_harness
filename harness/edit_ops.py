@@ -1,10 +1,40 @@
 from __future__ import annotations
 
 import difflib
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from .adapters.base import EditOutcome
+
+EDIT_TOOL_NAME = "edit_file"
+
+
+def edit_tool_spec() -> dict[str, Any]:
+    return {
+        "name": EDIT_TOOL_NAME,
+        "description": (
+            "Replace an exact substring in a UTF-8 file inside the workspace. "
+            "Include enough surrounding context to uniquely identify the target."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "old_string": {"type": "string"},
+                "new_string": {"type": "string"},
+            },
+            "required": ["path", "old_string", "new_string"],
+        },
+    }
+
+
+@dataclass
+class EditOutcome:
+    applied: bool
+    path: Path
+    unified_diff: str
+    match_mode: Literal["exact", "whitespace", "fuzzy", "patch", "none"]
+    error: str | None = None
 
 
 def resolve_in_repo(rel_path: str, repo_root: Path) -> Path:
@@ -42,7 +72,7 @@ def apply_substring_edit(
     *,
     allow_whitespace_fallback: bool = True,
 ) -> EditOutcome:
-    """Shared substring edit used by every adapter. Writes on success, returns an EditOutcome either way."""
+    """Apply the harness's substring edit and report the outcome."""
     rel_path = arguments["path"]
     old_str = arguments["old_string"]
     new_str = arguments["new_string"]

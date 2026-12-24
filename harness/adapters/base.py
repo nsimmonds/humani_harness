@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any, Callable, Literal, Protocol
+from typing import Any, Callable, Protocol
 
 
 # Vendor-neutral progress event. Adapters emit these via `on_event` while
@@ -38,25 +37,10 @@ class TurnResult:
     cache_read_tokens: int = 0
 
 
-@dataclass
-class EditOutcome:
-    applied: bool
-    path: Path
-    unified_diff: str
-    match_mode: Literal["exact", "whitespace", "fuzzy", "patch", "none"]
-    error: str | None = None
-
-
 class ModelAdapter(Protocol):
     name: str
     provider: str
     context_limit: int
-
-    def edit_tool_spec(self) -> dict[str, Any]:
-        ...
-
-    def apply_edit(self, arguments: dict[str, Any], repo_root: Path) -> EditOutcome:
-        ...
 
     def should_compact(self, messages: list[dict[str, Any]], last_input_tokens: int) -> bool:
         ...

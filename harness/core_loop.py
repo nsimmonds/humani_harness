@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .adapters.base import ModelAdapter, OnEvent
+from .edit_ops import EDIT_TOOL_NAME, apply_substring_edit, edit_tool_spec
 from .memory_store import LayeredMemoryStore, Memory, MemoryStore, format_memory_id
 from .rules_loader import RulesLoader
 from .sandbox import CommandResult, CommandRunner
@@ -340,10 +341,8 @@ class HarnessLoop:
         *,
         source_event_id: str | None = None,
     ) -> tuple[str, bool]:
-        edit_name = self.adapter.edit_tool_spec()["name"]
-
-        if name == edit_name:
-            outcome = self.adapter.apply_edit(arguments, self.repo_root)
+        if name == EDIT_TOOL_NAME:
+            outcome = apply_substring_edit(arguments, self.repo_root)
             self.touched_paths.append(outcome.path)
             self.transcript.append(
                 "edit",
@@ -549,7 +548,7 @@ class HarnessLoop:
                     truncate_tool_results=truncate_tr,
                 )
 
-            tools = self._base_tools() + [self.adapter.edit_tool_spec()]
+            tools = self._base_tools() + [edit_tool_spec()]
             result = self.adapter.complete(
                 self._system_prompt(), messages, tools, on_event=self.on_event
             )

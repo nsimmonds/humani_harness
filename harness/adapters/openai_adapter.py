@@ -23,11 +23,9 @@ from __future__ import annotations
 import json
 import os
 import uuid
-from pathlib import Path
 from typing import Any
 
-from ..edit_ops import apply_substring_edit
-from .base import EditOutcome, OnEvent, ToolCall, TurnResult
+from .base import OnEvent, ToolCall, TurnResult
 
 
 class OpenAIAdapter:
@@ -78,27 +76,6 @@ class OpenAIAdapter:
         self.client = client
 
     # ---- harness protocol --------------------------------------------------
-
-    def edit_tool_spec(self) -> dict[str, Any]:
-        return {
-            "name": "edit_file",
-            "description": (
-                "Replace an exact substring in a UTF-8 file inside the workspace. "
-                "Include enough surrounding context to uniquely identify the target."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "old_string": {"type": "string"},
-                    "new_string": {"type": "string"},
-                },
-                "required": ["path", "old_string", "new_string"],
-            },
-        }
-
-    def apply_edit(self, arguments: dict[str, Any], repo_root: Path) -> EditOutcome:
-        return apply_substring_edit(arguments, repo_root, allow_whitespace_fallback=True)
 
     def should_compact(self, messages: list[dict[str, Any]], last_input_tokens: int) -> bool:
         return last_input_tokens >= int(self.context_limit * self.compact_at_ratio)
