@@ -16,7 +16,9 @@ from .summarize import summarize_assistant_turn
 from .tool_registry import model_tool, tool_menu
 from .tool_result_store import ToolResultStore
 from .ui import strip_ansi
-from .transcript import TranscriptStore, is_memory_load_message, strip_scratchpads
+from .transcript import (
+    TranscriptStore, is_memory_load_message, strip_scratchpads, without_message_metadata,
+)
 
 
 # `<<WORD`, `<< WORD`, `<<-WORD`, `<<'WORD'`, `<<"WORD"`, and the `<<<` (herestring)
@@ -786,6 +788,7 @@ class HarnessLoop:
 
         truncate_tr = self.tool_result_store is not None
         recovering = False
+        status_after_tools = False
         # Reserve one extra request so a silent reply on the last allowed
         # model turn still gets a chance to produce a visible status.
         for turn_idx in range(max_turns + 1):
@@ -795,7 +798,9 @@ class HarnessLoop:
                 target_provider=self.adapter.provider,
                 truncate_tool_results=truncate_tr,
             )
-            if not recovering and self.adapter.should_compact(messages, self.last_input_tokens):
+            if not recovering and self.adapter.should_compact(
+                without_message_metadata(messages), self.last_input_tokens,
+            ):
                 # Strip any stale memory_load messages before compacting --
                 # the post-compaction load (appended immediately below)
                 # replaces them. Carrying them into the checkpoint would
@@ -821,8 +826,13 @@ class HarnessLoop:
                 )
 
             tools = [] if recovering else self._base_tools() + [edit_tool_spec()]
+            if status_after_tools and not recovering:
+                # Prompt after the complete batch to keep tool calls and their
+                # results paired. This prompt is not persisted in the transcript.
+                messages = [*messages, {"role": "user", "content": "status"}]
             result = self.adapter.complete(
-                self._system_prompt(tools), messages, tools, on_event=self.on_event
+                self._system_prompt(tools), without_message_metadata(messages), tools,
+                on_event=self.on_event,
             )
             self.last_input_tokens = result.input_tokens
 
@@ -899,6 +909,7 @@ class HarnessLoop:
                     )
                     is_error = True
                 self._append_tool_result(tc.id, tc.name, output, is_error)
+            status_after_tools = True
 
         self.transcript.append(
             "truncated",

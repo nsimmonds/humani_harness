@@ -80,26 +80,17 @@ def _scratchpad_elision_enabled() -> bool:
     return val not in ("1", "true", "yes", "on")
 
 
-_MEMORY_LOAD_MARKER = "[memory load — "
+_MESSAGE_KIND = "_humani_kind"
 
 
 def is_memory_load_message(msg: dict[str, Any]) -> bool:
-    """Was this message synthesized from a memory_load event?
+    """Identify a synthesized memory load independently of its wording."""
+    return msg.get(_MESSAGE_KIND) == "memory_load"
 
-    Used by core_loop to strip stale memory_load messages before handing
-    them to `adapter.compact()` -- compaction is immediately followed by
-    a fresh memory_load, and carrying the pre-compaction version into
-    the checkpoint would leave two in context.
 
-    Detection by rendered-content prefix is deliberate: keeps the wire
-    shape of messages a plain dict (no sidecar metadata adapters would
-    need to filter out), at the cost of coupling to the render format.
-    If render_memory_load_event changes its marker, this must change too.
-    """
-    if msg.get("role") != "user":
-        return False
-    content = msg.get("content", "")
-    return isinstance(content, str) and content.startswith(_MEMORY_LOAD_MARKER)
+def without_message_metadata(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Remove harness-only metadata before handing messages to an adapter."""
+    return [{key: value for key, value in msg.items() if key != _MESSAGE_KIND} for msg in messages]
 
 
 def render_memory_load_event(payload: dict[str, Any]) -> str:
@@ -112,7 +103,7 @@ def render_memory_load_event(payload: dict[str, Any]) -> str:
     """
     reason = payload.get("reason", "")
     memories = payload.get("memories") or []
-    header = f"{_MEMORY_LOAD_MARKER}{reason}]"
+    header = f"[memory load — {reason}]"
     if not memories:
         return f"{header}\n(no saved memories)"
     lines = [header]
@@ -287,7 +278,11 @@ class TranscriptStore:
                 # applies. The system prompt carries only the hint menu;
                 # full bodies live here and fall out of attention over time.
                 messages.append(
-                    {"role": "user", "content": render_memory_load_event(ev.payload)}
+                    {
+                        "role": "user",
+                        "content": render_memory_load_event(ev.payload),
+                        _MESSAGE_KIND: "memory_load",
+                    }
                 )
             elif ev.kind == "tool_result":
                 content = ev.payload["content"]
