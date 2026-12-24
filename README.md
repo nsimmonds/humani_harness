@@ -4,6 +4,8 @@
 
 ```Homo sum; humani nihil a me alienum puto```
 
+> I am human; I consider nothing human alien to me.
+
 ![Portrait of Terence](Portrait_of_Terence_from_Vaticana%2C_Vat._lat.jpg)
 
 # Humani Harness
@@ -151,7 +153,7 @@ previous adapter intact rather than wedging the session.
 
 ## Native workspace tools
 
-Humani can list directories (`ls`), find paths by filename glob (`find`), and search file contents (`grep`) without using the shell. The `grep` tool requires [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) on your `PATH`. It searches for a case-sensitive literal string and follows ripgrep’s default ignore rules when searching directories. The native `git` tool supports status, diff, staging explicit paths, committing staged changes, and pushing.
+Humani can and should list directories (`ls`), find paths by filename glob (`find`), and search file contents (`grep`) without using the shell. It is capable of calling bash commands, but they'll require approval in the session, while the native tools are by default permissionless. The `grep` tool requires [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) on your `PATH`. It searches for a case-sensitive literal string and follows ripgrep’s default ignore rules when searching directories. The native `git` tool supports status, diff, staging explicit paths, committing staged changes, and pushing.
 
 For large searches, `repo_grep(pattern, path)` uses the same literal ripgrep
 search but persists matching lines in a session-scoped
