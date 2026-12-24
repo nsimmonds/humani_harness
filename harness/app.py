@@ -479,9 +479,13 @@ _LINEBREAK_TOKEN = "///"
 
 def handle_subagent(state: ReplState, prompt: str, *, background: bool = False) -> None:
     palette = state.palette
+    parts = prompt.split(maxsplit=1)
+    local = bool(parts) and parts[0] == "--local"
+    if local:
+        prompt = parts[1] if len(parts) > 1 else ""
     if not prompt:
         command = "/subagent-start" if background else "/subagent"
-        print(palette.info(f"Usage: {command} <prompt>"))
+        print(palette.info(f"Usage: {command} [--local] <prompt>"))
         return
 
     jobs = _subagent_jobs(state) if background else None
@@ -489,7 +493,7 @@ def handle_subagent(state: ReplState, prompt: str, *, background: bool = False) 
         print(palette.error("Subagent job limit reached. Collect a finished job first."))
         return
 
-    backend, model = _downgrade_target()
+    backend, model = ("ollama", DEFAULT_MODELS["ollama"]) if local else (state.backend, state.model)
     try:
         adapter = reloader.make_adapter(backend, model)
     except Exception as exc:
@@ -1448,7 +1452,7 @@ def run_repl(
         print(palette.info(f"line editing: {backend_name()} | history: {history_path}"))
     print(palette.info(
         "Commands: !<shell cmd>, !!<prompt> (one-shot premium), ??<prompt> (one-shot downgrade), "
-        "/subagent <prompt>, /subagent-start <prompt>, /subagent-collect <job_id>, "
+        "/subagent [--local] <prompt>, /subagent-start [--local] <prompt>, /subagent-collect <job_id>, "
         "/reload, /model <backend> [model], /fork [event_id], /reveal [N|all], /browse, /session, /quit"
     ))
     print(palette.info(
