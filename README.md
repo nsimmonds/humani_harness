@@ -2,66 +2,117 @@
 
 A domain-neutral, model-agnostic coding agent harness in Python with the Anthropic API as the default backend (Gemini also supported), interactive REPL mode, live self-reload (`/reload`), on-the-fly adapter switching (`/model`), and auditable JSONL transcripts. No opaque reasoning blobs.
 
-## Quick start
+## Getting started
 
-Use a virtualenv. The install path below registers a `humani` console
-script via `pyproject.toml`'s `[project.scripts]`; that script is a shim
-pointing at whichever Python installed it. If you install into the system
-Python, the shim lives in a system `bin/` and breaks the moment macOS
-updates Python or Homebrew moves it. A per-repo venv keeps the shim
-stable and keeps optional SDKs out of your global site-packages.
+Humani ships with no provider baked in -- you install the harness once,
+then wire up whichever backends you want to call. Hosted backends need
+an API key and a vendor SDK; the local Ollama backend needs a running
+`ollama` daemon and no keys at all. You can mix and match: install
+several, pick one at launch with `--backend`, and switch mid-session
+with `/model <backend> [model]`.
+
+### 1. Install the harness
+
+Use a per-repo virtualenv. `pip install -e .` registers a `humani`
+console script pointing at that venv's Python, which keeps optional
+vendor SDKs out of your global site-packages and survives Homebrew /
+macOS Python upgrades.
 
 ```bash
-# One-time setup
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -e .                    # installs the `humani` console script
-
-# Run tests (zero API spend)
-python -m unittest discover -s tests -v
-
-# Install the Anthropic SDK for the default backend
-pip install anthropic
-export ANTHROPIC_API_KEY="your-key-here"
-
-# Optional: Gemini backend (--backend gemini or /model gemini)
-pip install google-genai
-export GEMINI_API_KEY="your-key-here"
-
-# Optional: OpenAI backend (--backend openai or /model openai)
-pip install openai
-export OPENAI_API_KEY="your-key-here"
-
-# Optional: Ollama backend for local open-weight models
-# (--backend ollama or /model ollama). No pip install, no API key -- the
-# adapter uses stdlib urllib against a local Ollama server. Pull a model
-# first: `ollama pull qwen3:8b` (or llama3.1:8b, mistral:7b, deepseek-coder,
-# ...). Override the server with OLLAMA_HOST=host:port. For a protected
-# deployment (Ollama behind a reverse proxy that enforces auth), set
-# OLLAMA_TOKEN to have the adapter send `Authorization: Bearer <token>`.
-
-# Start interactive mode (defaults to anthropic:claude-opus-4-7)
-humani
+pip install -e .                       # installs the `humani` console script
+python -m unittest discover -s tests -v   # optional smoke test, zero API spend
 ```
 
-### Running `humani` outside the venv
-
-Activating the venv every time is fine, but if you want `humani` to work
-from any directory without `source .venv/bin/activate`, symlink the
-console script into a directory already on your `PATH`:
+If you want `humani` on your `PATH` without activating the venv every
+time, symlink the shim:
 
 ```bash
 ln -s "$PWD/.venv/bin/humani" ~/.local/bin/humani     # or /usr/local/bin
 ```
 
-The symlink points into the venv, so the shim keeps using the venv's
-Python and site-packages. If you ever delete or rebuild `.venv`, re-run
-`pip install -e .` inside it; the symlink itself stays valid as long as
-`.venv/bin/humani` exists.
+The symlink points into the venv, so the shim keeps using its Python
+and site-packages. Rebuild `.venv`? Re-run `pip install -e .` inside
+it; the symlink itself stays valid as long as `.venv/bin/humani`
+exists. `humani` treats `--repo` as the workspace root (default: cwd),
+so run it from the project you want to work on, not from this
+checkout.
 
-`humani` reads `--repo` as the workspace root (default: current
-directory), so run it from the project you want to work on, not from the
-humani_harness checkout.
+### 2. Pick a backend
+
+| Backend     | Default model                 | SDK to install      | Env var                        |
+| ----------- | ----------------------------- | ------------------- | ------------------------------ |
+| `anthropic` | `claude-opus-4-7` (default)   | `pip install anthropic`    | `ANTHROPIC_API_KEY`            |
+| `openai`    | `gpt-6.2-sol`                 | `pip install openai`       | `OPENAI_API_KEY`               |
+| `gemini`    | `gemini-helium`               | `pip install google-genai` | `GEMINI_API_KEY`               |
+| `vercel`    | `anthropic/claude-opus-4.7`   | `pip install openai`       | `VERCEL_AI_GATEWAY_API_KEY`    |
+| `ollama`    | `qwen3:8b`                    | none (stdlib only)         | none (optional `OLLAMA_HOST`/`OLLAMA_TOKEN`) |
+| `mock`      | `mock-1`                      | none                       | none (for tests)               |
+
+### 3. Hosted providers (API keys)
+
+Install the SDK for the backend you want, export the key, and launch:
+
+```bash
+# Anthropic (the default; no --backend flag needed)
+pip install anthropic
+export ANTHROPIC_API_KEY="sk-ant-..."
+humani
+
+# OpenAI
+pip install openai
+export OPENAI_API_KEY="sk-..."
+humani --backend openai
+
+# Google Gemini
+pip install google-genai
+export GEMINI_API_KEY="..."
+humani --backend gemini
+
+# Vercel AI Gateway -- OpenAI-compatible, fans out to many vendors.
+# Model IDs are "<vendor>/<model>", e.g. anthropic/claude-opus-4.7,
+# openai/gpt-4o-mini, google/gemini-2.5-flash. Hit the /v1/models
+# endpoint with your key to list the full catalog.
+pip install openai
+export VERCEL_AI_GATEWAY_API_KEY="..."
+humani --backend vercel                            # uses default model
+humani --backend vercel --model openai/gpt-4o-mini # override
+```
+
+### 4. Local open-weight models with Ollama
+
+The Ollama backend uses stdlib `urllib` against a local server, so
+there's no SDK to install and no API key. You do need `ollama`
+installed and a model pulled.
+
+```bash
+# Install Ollama (macOS: brew install ollama; Linux: see ollama.com/download)
+ollama serve &                 # start the daemon if it isn't already
+ollama pull qwen3:8b           # or llama3.1:8b, mistral:7b, deepseek-coder, ...
+
+humani --backend ollama                      # uses qwen3:8b
+humani --backend ollama --model llama3.1:8b  # override
+```
+
+Point at a non-local server with `OLLAMA_HOST=host:port`. If Ollama
+sits behind a reverse proxy that enforces auth, set `OLLAMA_TOKEN` and
+the adapter will send `Authorization: Bearer <token>`.
+
+### 5. Switching backends mid-session
+
+Once the REPL is running, `/model` swaps adapters without losing
+conversation state:
+
+```
+/model                              # show current backend:model
+/model openai                       # switch to OpenAI, default model
+/model vercel anthropic/claude-sonnet-5.6
+/model ollama qwen3:8b
+```
+
+Failed switches (missing SDK, bad key, unreachable Ollama) leave the
+previous adapter intact rather than wedging the session.
 
 ## Interactive REPL commands
 
