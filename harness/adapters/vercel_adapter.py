@@ -17,7 +17,7 @@ class VercelAdapter:
         return last_input_tokens >= int(self.context_limit * self.compact_at_ratio)
 
     def __init__(self, model: str, *, client: Any | None = None) -> None:
-        self.name = "anthropic/claude-opus-4.7"
+        self.name = model
         if client is None:
             from openai import OpenAI
 

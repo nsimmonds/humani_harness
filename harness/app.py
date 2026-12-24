@@ -46,6 +46,7 @@ DEFAULT_MODELS = {
     "gemini": "gemini-helium",
     "anthropic": "claude-opus-4-7",
     "openai": "gpt-6.2-sol",
+    "vercel": "anthropic/claude-opus-4.7",
     "ollama": "qwen3:8b",
     "mock": "mock-1",
     "claude-cli": "claude-cli",
@@ -443,8 +444,8 @@ def handle_model_switch(state: ReplState, line: str) -> None:
     if len(parts) < 2:
         print(palette.info(f"Current adapter: {state.backend}:{state.model}"))
         return
-    if parts[1] not in ("gemini", "anthropic", "openai", "ollama", "mock"):
-        print(palette.error("Usage: /model <gemini|anthropic|openai|ollama|mock> [model_name]"))
+    if parts[1] not in ("gemini", "anthropic", "openai", "vercel", "ollama", "mock"):
+        print(palette.error("Usage: /model <gemini|anthropic|openai|vercel|ollama|mock> [model_name]"))
         return
     # Build the adapter first; only commit state once the build succeeds.
     # Previously state.backend/model were set before the build, so a failed
@@ -1549,7 +1550,7 @@ def build_argparser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--backend",
-        choices=("gemini", "anthropic", "openai", "ollama", "mock", "claude-cli"),
+        choices=tuple(DEFAULT_MODELS),
         default="anthropic",
     )
     parser.add_argument("--model", default=None, help="Model ID (defaults per backend)")
