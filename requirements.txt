@@ -1,0 +1,13 @@
+# Requires Python 3.11+. From the repo root: python -m pip install -r requirements.txt
+-e .
+
+# Hosted backend SDKs (OpenAI also covers Vercel AI Gateway).
+anthropic==2.23.0
+google-genai==3.12.0
+openai==3.76.1
+
+# Optional system tools (install separately, not with pip):
+# Git: native Git operations
+# ripgrep (rg): workspace content search
+# Ollama: local models
+# Claude CLI: claude-cli backend

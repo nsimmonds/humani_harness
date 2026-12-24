@@ -13,7 +13,7 @@ EDIT_TOOL_NAME = "edit_file"
 
 @model_tool(
     name=EDIT_TOOL_NAME,
-    brief="Replace text in a workspace file.",
+    brief="Create a workspace file or replace text in one.",
 )
 def edit_tool_spec() -> dict[str, Any]:
     return {
@@ -21,7 +21,10 @@ def edit_tool_spec() -> dict[str, Any]:
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "UTF-8 file relative to the workspace root."},
-                "old_string": {"type": "string", "description": "Exact text with enough context to match uniquely."},
+                "old_string": {
+                    "type": "string",
+                    "description": "Unique exact text to replace. Use an empty string to create a new file (parent directory must exist).",
+                },
                 "new_string": {"type": "string"},
             },
             "required": ["path", "old_string", "new_string"],
@@ -34,7 +37,7 @@ class EditOutcome:
     applied: bool
     path: Path
     unified_diff: str
-    match_mode: Literal["exact", "whitespace", "fuzzy", "patch", "none"]
+    match_mode: Literal["exact", "whitespace", "fuzzy", "patch", "create", "none"]
     error: str | None = None
 
 
@@ -80,8 +83,26 @@ def apply_substring_edit(
 
     try:
         target = resolve_in_repo(rel_path, repo_root)
-    except ValueError as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         return EditOutcome(False, Path(rel_path), "", "none", str(exc))
+
+    if old_str == "":
+        # Resolve the parent for containment, but keep the final component
+        # so exclusive creation rejects existing files and dangling symlinks.
+        requested = repo_root / rel_path
+        try:
+            parent = resolve_in_repo(str(requested.parent.resolve()), repo_root)
+            destination = parent / requested.name
+            with destination.open("x", encoding="utf-8", newline="") as file:
+                file.write(new_str)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return EditOutcome(False, target, "", "none", str(exc))
+        diff = "".join(difflib.unified_diff(
+            [], new_str.splitlines(keepends=True),
+            fromfile="/dev/null", tofile=f"b/{rel_path}",
+        ))
+        return EditOutcome(True, destination, diff, "create")
+
     if not target.is_file():
         return EditOutcome(False, target, "", "none", f"File not found: {rel_path}")
 
