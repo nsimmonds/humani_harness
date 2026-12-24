@@ -9,6 +9,7 @@ from typing import Any, Callable
 from .adapters.base import ModelAdapter, OnEvent
 from .edit_ops import EDIT_TOOL_NAME, apply_substring_edit, edit_tool_spec, resolve_in_repo
 from .memory_store import LayeredMemoryStore, Memory, MemoryStore, format_memory_id
+from .repo_grep import dispatch_repo_grep
 from .rules_loader import RulesLoader
 from .sandbox import CommandResult, CommandRunner
 from .summarize import summarize_assistant_turn
@@ -307,10 +308,41 @@ class HarnessLoop:
             },
         }
 
+    @model_tool(name="repo_grep", brief="Search workspace text for a literal string; store all matches and return a search ID and file counts.")
+    def _repo_grep_spec(self) -> dict[str, Any]:
+        return {
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Case-sensitive single-line literal string; not a regex."},
+                    "path": {"type": "string", "description": "Workspace-relative file or directory; defaults to the root."},
+                },
+                "required": ["pattern"],
+                "additionalProperties": False,
+            },
+        }
+
+    @model_tool(name="grep_results", brief="Retrieve a bounded page from repo_grep by search ID; use match line numbers for targeted read_file calls.")
+    def _grep_results_spec(self) -> dict[str, Any]:
+        return {
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "search_id": {"type": "string", "description": "ID returned by repo_grep."},
+                    "path": {"type": "string", "description": "Optional exact workspace-relative file from the search."},
+                    "offset": {"type": "integer", "minimum": 0, "description": "Use next_offset from the previous page; defaults to 0."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum rows; defaults to 20. A page may contain fewer to stay within the context budget."},
+                },
+                "required": ["search_id"],
+                "additionalProperties": False,
+            },
+        }
+
     def _base_tools(self) -> list[dict[str, Any]]:
         tools = [
             self._run_command_spec(), self._read_file_spec(), self._git_spec(),
             self._ls_spec(), self._find_spec(), self._grep_spec(),
+            self._repo_grep_spec(), self._grep_results_spec(),
         ]
         if self.tool_result_store is not None:
             tools.append(self._recall_tool_result_spec())
@@ -564,6 +596,12 @@ class HarnessLoop:
             return self._list_workspace(name, arguments)
         if name == "grep":
             return self._grep_workspace(arguments)
+        if name in ("repo_grep", "grep_results"):
+            return dispatch_repo_grep(
+                name, arguments, root=self.repo_root,
+                session_path=self.transcript.path,
+                timeout=self.runner.timeout_seconds,
+            )
 
         if name == EDIT_TOOL_NAME:
             outcome = apply_substring_edit(arguments, self.repo_root)

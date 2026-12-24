@@ -153,6 +153,18 @@ previous adapter intact rather than wedging the session.
 
 Humani can list directories (`ls`), find paths by filename glob (`find`), and search file contents (`grep`) without using the shell. The `grep` tool requires [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) on your `PATH`. It searches for a case-sensitive literal string and follows ripgrep’s default ignore rules when searching directories. The native `git` tool supports status, diff, staging explicit paths, committing staged changes, and pushing.
 
+For large searches, `repo_grep(pattern, path)` uses the same literal ripgrep
+search but persists the complete set of matching lines in a session-scoped
+SQLite database (`<session>.jsonl.grep.db`, beside the transcript). Its output
+is a search ID, total match/file counts, and a bounded preview of the files.
+`grep_results(search_id, path, offset, limit)` retrieves small pages of matches
+with workspace-relative paths and line numbers; the optional path filters to
+a single file. Follow `next_offset` until it is null, and use `read_file` for
+surrounding lines. Long matching lines are stored in full but previewed in
+the page. Neither tool needs shell approval. Results are snapshots, so rerun
+the search after relevant workspace edits. The database survives /reload and
+/resume, but is not copied by /fork.
+
 If the model ends a turn without a visible reply, Humani sends `status` once with tools disabled. If the retry is also silent, Humani displays a notice.
 
 ## Interactive REPL commands
