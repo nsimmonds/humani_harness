@@ -5,6 +5,7 @@ import uuid
 from dataclasses import asdict, dataclass
 from itertools import islice
 from pathlib import Path
+from typing import TextIO
 
 from .adapters.base import ModelAdapter, ToolCall
 from .transcript import TranscriptStore
@@ -18,21 +19,80 @@ _PRIVATE_DIRS = {".git", ".humani", ".harness_sessions", "subagents"}
 
 
 def _read_tools() -> list[dict]:
+    path = {"type": "string"}
     return [
         {
-            "name": name,
-            "description": description,
+            "name": "list_directory",
+            "description": "List entries in a workspace-relative directory. Use '.' for the workspace root.",
             "parameters": {
                 "type": "object",
-                "properties": {"path": {"type": "string"}},
+                "properties": {"path": path},
                 "required": ["path"],
             },
-        }
-        for name, description in (
-            ("list_directory", "List entries in a workspace-relative directory. Use '.' for the workspace root."),
-            ("read_file", "Read the beginning of a workspace-relative UTF-8 text file."),
-        )
+        },
+        {
+            "name": "read_file",
+            "description": (
+                "Read a workspace-relative UTF-8 text file. Use short, inclusive, "
+                "1-based line ranges to keep context focused. If truncated, "
+                "use the continuation arguments in the result."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": path,
+                    "start_line": {"type": "integer", "minimum": 1},
+                    "end_line": {"type": "integer", "minimum": 1},
+                    "start_column": {
+                        "type": "integer", "minimum": 1,
+                        "description": "1-based character position on start_line. Use only to resume a split line.",
+                    },
+                },
+                "required": ["path"],
+            },
+        },
     ]
+
+
+def _read_lines(stream: TextIO, start: int, end: int | None, column: int) -> str:
+    # Skip in bounded chunks so a single huge line doesn't defeat the cap.
+    line = 1
+    while line < start:
+        chunk = stream.readline(_MAX_READ_CHARS)
+        if not chunk:
+            return ""
+        if chunk.endswith("\n"):
+            line += 1
+    skip = column - 1
+    while skip:
+        chunk = stream.readline(min(skip, _MAX_READ_CHARS))
+        if not chunk or chunk.endswith("\n"):
+            raise ValueError("start_column is beyond the requested line")
+        skip -= len(chunk)
+
+    parts: list[str] = []
+    remaining = _MAX_READ_CHARS
+    while end is None or line <= end:
+        chunk = stream.readline(remaining + 1)
+        if not chunk:
+            break
+        if len(chunk) > remaining:
+            # Prefer a whole-line boundary, but split a line that cannot
+            # fit on a fresh page. The cursor always points to unread text.
+            if not parts:
+                parts.append(chunk[:remaining])
+                column += remaining
+            cursor = f"start_line={line}"
+            if column > 1:
+                cursor += f", start_column={column}"
+            if end is not None:
+                cursor += f", end_line={end}"
+            return "".join(parts) + f"\n[File output truncated. Continue with {cursor}.]"
+        parts.append(chunk)
+        remaining -= len(chunk)
+        line += 1
+        column = 1
+    return "".join(parts)
 
 
 def _read_workspace(call: ToolCall, root: Path, private_paths: set[Path]) -> tuple[str, bool]:
@@ -63,11 +123,18 @@ def _read_workspace(call: ToolCall, root: Path, private_paths: set[Path]) -> tup
             return ("\n".join(names[:_MAX_DIR_ENTRIES]) or "(empty listing)") + suffix, False
         if not target.is_file():
             return "Not a regular file.", True
+        start = call.arguments.get("start_line", 1)
+        end = call.arguments.get("end_line", None)
+        column = call.arguments.get("start_column", 1)
+        for name, value in (("start_line", start), ("end_line", end), ("start_column", column)):
+            if name == "end_line" and value is None:
+                continue
+            if type(value) is not int or value < 1:
+                return f"{name} must be a positive integer.", True
+        if end is not None and end < start:
+            return "end_line must be at least start_line.", True
         with target.open(encoding="utf-8") as stream:
-            content = stream.read(_MAX_READ_CHARS + 1)
-        if len(content) > _MAX_READ_CHARS:
-            content = content[:_MAX_READ_CHARS] + "\n[File output truncated.]"
-        return content, False
+            return _read_lines(stream, start, end, column), False
     except (OSError, ValueError, RuntimeError) as exc:
         return f"Could not access path: {exc}", True
 
