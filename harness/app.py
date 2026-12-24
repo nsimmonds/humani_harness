@@ -21,6 +21,7 @@ try:  # POSIX terminal primitives for the single-key approval read
 except ImportError:  # pragma: no cover - non-POSIX
     termios = None  # type: ignore[assignment]
     tty = None  # type: ignore[assignment]
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,7 +36,7 @@ from .progress import make_progress
 from .repl_input import backend_name, enable_line_editing, wrap_for_readline
 from .rules_loader import RulesLoader
 from .sandbox import CommandRunner
-from .subagent import spawn_subagent
+from .subagent import SubagentResult, spawn_subagent
 from .tool_result_store import ToolResultStore, default_store_path as default_tool_result_store_path
 from .transcript import TranscriptStore, fork_transcript
 from .ui import Palette, supports_color
@@ -311,6 +312,7 @@ class ReplState:
     approvals: approvals_mod.ApprovalStore = field(
         default_factory=approvals_mod.ApprovalStore
     )
+    subagent_jobs: dict[str, Future[SubagentResult]] = field(default_factory=dict)
 
 
 # Dispatcher return values. Strings (not enums) so a reloaded dispatcher stays
@@ -352,6 +354,10 @@ def dispatch_repl_command(state: ReplState, line: str) -> str:
         _self.handle_session(state)
     elif line == "/reload":
         _self.handle_reload(state)
+    elif line == "/subagent-start" or line.startswith("/subagent-start "):
+        _self.handle_subagent(state, line.removeprefix("/subagent-start").strip(), background=True)
+    elif line == "/subagent-collect" or line.startswith("/subagent-collect "):
+        _self.handle_subagent_collect(state, line.removeprefix("/subagent-collect").strip())
     elif line == "/subagent" or line.startswith("/subagent "):
         _self.handle_subagent(state, line[len("/subagent"):].strip())
     elif line.startswith("/model"):
@@ -471,10 +477,16 @@ def handle_fork(state: ReplState, line: str) -> None:
 _LINEBREAK_TOKEN = "///"
 
 
-def handle_subagent(state: ReplState, prompt: str) -> None:
+def handle_subagent(state: ReplState, prompt: str, *, background: bool = False) -> None:
     palette = state.palette
     if not prompt:
-        print(palette.info("Usage: /subagent <prompt>"))
+        command = "/subagent-start" if background else "/subagent"
+        print(palette.info(f"Usage: {command} <prompt>"))
+        return
+
+    jobs = _subagent_jobs(state) if background else None
+    if jobs is not None and len(jobs) >= 4:
+        print(palette.error("Subagent job limit reached. Collect a finished job first."))
         return
 
     backend, model = _downgrade_target()
@@ -484,7 +496,8 @@ def handle_subagent(state: ReplState, prompt: str) -> None:
         print(palette.error(f"Could not start subagent ({backend}/{model}): {exc}"))
         return
 
-    result = spawn_subagent(
+    run = spawn_subagent
+    options = dict(
         adapter=adapter,
         system_prompt=(
             "You are an independent assistant with read-only workspace access. "
@@ -497,6 +510,62 @@ def handle_subagent(state: ReplState, prompt: str) -> None:
         parent_transcript=state.store,
         workspace_root=state.repo,
     )
+    if jobs is None:
+        _print_subagent_result(state, run(**options))
+        return
+
+    job_id = uuid.uuid4().hex[:12]
+    future: Future[SubagentResult] = Future()
+
+    def work() -> None:
+        try:
+            future.set_result(run(**options))
+        except Exception as exc:
+            future.set_exception(exc)
+
+    # A blocked provider request must not keep the REPL process alive on quit.
+    worker = threading.Thread(target=work, name=f"subagent-{job_id}", daemon=True)
+    jobs[job_id] = future
+    try:
+        worker.start()
+    except RuntimeError as exc:
+        del jobs[job_id]
+        print(palette.error(f"Could not start subagent job: {exc}"))
+        return
+    print(palette.info(f"Subagent job {job_id} started. Collect with /subagent-collect {job_id}"))
+
+
+def _subagent_jobs(state: ReplState) -> dict[str, Future[SubagentResult]]:
+    # A REPL started before this field existed keeps its state across /reload.
+    if not hasattr(state, "subagent_jobs"):
+        state.subagent_jobs = {}
+    return state.subagent_jobs
+
+
+def handle_subagent_collect(state: ReplState, job_id: str) -> None:
+    palette = state.palette
+    if not job_id:
+        print(palette.info("Usage: /subagent-collect <job_id>"))
+        return
+    jobs = _subagent_jobs(state)
+    future = jobs.get(job_id)
+    if future is None:
+        print(palette.error(f"Unknown subagent job: {job_id}"))
+        return
+    if not future.done():
+        print(palette.info(f"Subagent job {job_id} is still running."))
+        return
+    del jobs[job_id]
+    try:
+        result = future.result()
+    except Exception as exc:
+        print(palette.error(f"Subagent job {job_id} failed: {exc}"))
+        return
+    _print_subagent_result(state, result)
+
+
+def _print_subagent_result(state: ReplState, result: SubagentResult) -> None:
+    palette = state.palette
     if result.error is not None:
         print(palette.error(f"Subagent failed: {result.error}"))
     if result.text:
@@ -1373,7 +1442,9 @@ def run_repl(
     if history_path:
         print(palette.info(f"line editing: {backend_name()} | history: {history_path}"))
     print(palette.info(
-        "Commands: !<shell cmd>, !!<prompt> (one-shot premium), ??<prompt> (one-shot downgrade), /subagent <prompt>, /reload, /model <backend> [model], /fork [event_id], /reveal [N|all], /browse, /session, /quit"
+        "Commands: !<shell cmd>, !!<prompt> (one-shot premium), ??<prompt> (one-shot downgrade), "
+        "/subagent <prompt>, /subagent-start <prompt>, /subagent-collect <job_id>, "
+        "/reload, /model <backend> [model], /fork [event_id], /reveal [N|all], /browse, /session, /quit"
     ))
     print(palette.info(
         "During a model turn, Ctrl-B toggles the scratchpad spinner ↔ reveal. "
