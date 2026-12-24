@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 from harness import app as app_mod
+from harness.adapters.base import ToolCall, TurnResult
+from harness.adapters.mock_adapter import MockAdapter
 from harness.ui import Palette
 
 
@@ -46,6 +48,57 @@ class DispatchUsesLiveModuleLookup(unittest.TestCase):
                 app_mod.handle_prompt = original
 
             self.assertEqual(captured, ["hello world"])
+
+
+class PlanMode(unittest.TestCase):
+    def test_plan_restricts_model_tools_until_explicit_exit(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        with mock.patch.object(app_mod, "MEMORY_PATH", Path(temp.name) / "memory.db"):
+            root = Path(temp.name)
+            state = _state(root)
+            self.addCleanup(state.loop.memory_store.user.close)
+            self.addCleanup(state.loop.tool_result_store.close)
+            target = root / "unexpected.txt"
+            adapter = MockAdapter([
+                TurnResult(tool_calls=[
+                    ToolCall("edit", "edit_file", {
+                        "path": target.name, "old_string": "", "new_string": "unexpected",
+                    }),
+                    ToolCall("inspect", "subagent", {"prompt": "Inspect the workspace"}),
+                ]),
+                TurnResult(text="Proposed plan"),
+                TurnResult(text="Plan revised"),
+            ])
+            state.loop.switch_adapter(adapter)
+            with (
+                mock.patch.object(adapter, "complete", wraps=adapter.complete) as complete,
+                mock.patch.object(state.loop, "_plan_subagent", return_value=("Findings", False)) as child,
+                mock.patch.object(app_mod, "CtrlBPoller"),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                app_mod.dispatch_repl_command(state, "/plan Inspect the workspace")
+                app_mod.dispatch_repl_command(state, "Revise the plan")
+                self.assertTrue(state.loop.plan_mode)
+                self.assertEqual(complete.call_count, 3)
+                for call in complete.call_args_list:
+                    self.assertEqual([spec["name"] for spec in call.args[2]], ["subagent"])
+                child.assert_called_once_with({"prompt": "Inspect the workspace"})
+                self.assertFalse(target.exists())
+                results = {event.payload["tool_call_id"]: event.payload
+                           for event in state.store.events() if event.kind == "tool_result"}
+                self.assertTrue(results["edit"]["is_error"])
+                self.assertFalse(results["inspect"]["is_error"])
+                self.assertEqual(results["inspect"]["content"], "Findings")
+
+                app_mod.dispatch_repl_command(state, "/plan off")
+                self.assertFalse(state.loop.plan_mode)
+                self.assertEqual(complete.call_count, 3)
+                self.assertIn("edit_file", {spec["name"] for spec in state.loop.model_tools()})
+
+            transitions = [event.payload["enabled"] for event in state.store.events()
+                           if event.kind == "plan_mode"]
+            self.assertEqual(transitions, [True, False])
 
 
 class PeriodicHelpTips(unittest.TestCase):

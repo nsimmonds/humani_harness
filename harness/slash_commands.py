@@ -17,6 +17,7 @@ class SlashCommand:
 _EXIT_COMMAND = SlashCommand("Exit the REPL (also quit or exit).")
 SLASH_COMMANDS = {
     "/help": SlashCommand("Show the help file.", "handle_help"),
+    "/plan": SlashCommand("Enter or inspect plan mode, or exit it with off.", "handle_plan", "[<prompt>|off]"),
     "/session": SlashCommand("Show the active session.", "handle_session"),
     "/reload": SlashCommand("Reload the harness.", "handle_reload"),
     "/model": SlashCommand("Show or switch the active model.", "handle_model_switch", "[backend] [model]", full_line=True),

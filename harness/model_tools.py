@@ -233,6 +233,21 @@ def edit_tool_spec() -> dict[str, Any]:
         },
     }
 
+PLAN_TOOL_NAME = "subagent"
+
+
+@model_tool(name=PLAN_TOOL_NAME, brief="Model tool to ask a read-only subagent to investigate the workspace.")
+def plan_tool_spec() -> dict[str, Any]:
+    return {
+        "parameters": {
+            "type": "object",
+            "properties": {"prompt": {"type": "string"}},
+            "required": ["prompt"],
+            "additionalProperties": False,
+        },
+    }
+
+
 def build_model_tools(
     *, recall_results: bool, memory_scopes: tuple[str, ...] | None,
 ) -> list[dict[str, Any]]:

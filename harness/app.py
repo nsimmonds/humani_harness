@@ -413,6 +413,19 @@ def handle_help(state: ReplState) -> None:
     print(state.palette.info("\n\n".join(filter(None, sections))))
 
 
+def handle_plan(state: ReplState, prompt: str) -> None:
+    if not prompt:
+        mode = "on" if state.loop.plan_mode else "off"
+        print(state.palette.info(f"Plan mode is {mode}. Use /plan <prompt> or /plan off."))
+        return
+    if prompt == "off":
+        state.loop.set_plan_mode(False)
+        print(state.palette.info("Plan mode off. No plan was executed."))
+        return
+    state.loop.set_plan_mode(True)
+    sys.modules[__name__].handle_prompt(state, prompt)
+
+
 def handle_session(state: ReplState) -> None:
     print(state.palette.info(
         f"session_id={state.store.session_id} path={state.store.path} "
@@ -1522,9 +1535,8 @@ def run_repl(
             # and leaves a stale character glued to the prompt on up-arrow
             # history recall.
             print()
-            line = input(
-                wrap_for_readline(state.palette.prompt("humani> "))
-            ).strip()
+            prompt_label = "humani [PLAN]> " if getattr(state.loop, "plan_mode", False) else "humani> "
+            line = input(wrap_for_readline(state.palette.prompt(prompt_label))).strip()
         except (EOFError, KeyboardInterrupt):
             print("\nExiting.")
             break
