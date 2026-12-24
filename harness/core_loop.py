@@ -163,6 +163,14 @@ class HarnessLoop:
             "matching memories back into fresh context."
         )
 
+    def _memory_write_scopes(self) -> tuple[str, ...]:
+        store = self.memory_store
+        # /reload preserves live stores, whose classes may predate the reload.
+        # Inspect the configured repo store rather than comparing class identity.
+        if getattr(store, "repo", None) is not None:
+            return ("repo", "user")
+        return (getattr(store, "scope_label", "user"),)
+
     def _base_tools(self) -> list[dict[str, Any]]:
         tools: list[dict[str, Any]] = [
             {
@@ -218,6 +226,11 @@ class HarnessLoop:
             # Memory tools are advertised only when a store is wired.
             # The matching hint menu in the system prompt tells the model
             # when to reach for recall; remember is self-descriptive.
+            scopes = self._memory_write_scopes()
+            scope_description = (
+                'Default: repo. Set `scope="user"` for facts that cross projects. '
+                if len(scopes) > 1 else ""
+            )
             tools.extend([
                 {
                     "name": "remember",
@@ -226,13 +239,7 @@ class HarnessLoop:
                         "full memory text; `hints` are short pointer labels "
                         "(words or phrases, lowercased) used later to recall "
                         "this memory. Omit hints for always-on facts. "
-                        "`scope` picks between a per-repo store "
-                        "(`.humani/memory.db` in the workspace) and the "
-                        "global user store (`~/.humani/memory.db`). Default: "
-                        "repo if this workspace has a repo store, else user. "
-                        "Use `scope=\"user\"` for facts that cross projects "
-                        "(terminal quirks, model preferences); use `scope="
-                        "\"repo\"` for project-specific facts. "
+                        f"{scope_description}"
                         "The user is asked to approve every write."
                     ),
                     "parameters": {
@@ -243,10 +250,8 @@ class HarnessLoop:
                                 "type": "array",
                                 "items": {"type": "string"},
                             },
-                            "scope": {
-                                "type": "string",
-                                "enum": ["repo", "user"],
-                            },
+                            **({"scope": {"type": "string", "enum": list(scopes)}}
+                               if len(scopes) > 1 else {}),
                         },
                         "required": ["body"],
                     },
@@ -445,14 +450,12 @@ class HarnessLoop:
                 hints = [str(h) for h in raw_hints if isinstance(h, (str, int, float))]
             if not body:
                 return "remember: body is required and must be non-empty", True
-            # Scope is optional and only meaningful on a LayeredMemoryStore.
-            # Plain MemoryStore silently ignores it (its `remember` doesn't
-            # accept the kwarg) -- surface a clear error instead of falling
-            # through to a TypeError.
             raw_scope = arguments.get("scope")
-            if raw_scope is not None and raw_scope not in ("repo", "user"):
+            scopes = self._memory_write_scopes()
+            if raw_scope is not None and raw_scope not in scopes:
                 return (
-                    f"remember: scope must be 'repo' or 'user' (got {raw_scope!r})",
+                    f"remember: scope {raw_scope!r} is unavailable; "
+                    f"available scopes: {', '.join(scopes)}",
                     True,
                 )
             if self.approve_memory_write and not self.approve_memory_write(body, hints):
@@ -463,14 +466,8 @@ class HarnessLoop:
                     source_provider=self.adapter.provider,
                     source_model=self.adapter.name,
                 )
-                if isinstance(self.memory_store, LayeredMemoryStore):
+                if len(scopes) > 1 and raw_scope is not None:
                     write_kwargs["scope"] = raw_scope
-                elif raw_scope is not None:
-                    return (
-                        "remember: this session has no layered memory store; "
-                        "`scope` is only meaningful when a repo store exists",
-                        True,
-                    )
                 mem = self.memory_store.remember(body, hints, **write_kwargs)
             except ValueError as exc:
                 return f"remember: {exc}", True

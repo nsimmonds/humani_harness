@@ -1,15 +1,30 @@
 # humani_harness
 
-A domain-neutral, model-agnostic coding agent harness in Python with the Anthropic API as the default backend (Gemini also supported), interactive REPL mode, live self-reload (`/reload`), on-the-fly adapter switching (`/model`), and auditable JSONL transcripts. No opaque reasoning blobs.
+A model-agnostic coding harness written in Python. Humani is a human-in-the-loop harness; it can call subagents but the intent is for the user to drive. Other harnesses will likely work better for "vibecoding" or massive untouched agent swarms. Humani is opinoinated and it believes the best software is written in "centaur mode", which involves a human mind driving a powerful engine. I guess I mixed metaphors there, maybe it's more like Headmaster Transformer mode.
+
+Humani has a dynamic reload feature. Changes outside of `cli.py` can be reloaded with a /reload command while working. This *can* break the harness, you have been warned. Don't do that if you're not confident you can fix it.
 
 ## Getting started
 
-Humani ships with no provider baked in -- you install the harness once,
-then wire up whichever backends you want to call. Hosted backends need
-an API key and a vendor SDK; the local Ollama backend needs a running
+Humani ships with adapters for several API hosts.
+
+Anthropic
+OpenAI
+Gemini
+Vercal
+Local Ollama
+
+The existing pattern can be easily and quickly extended to other hosts.
+
+Hosted backends need an API key and a vendor SDK; the local Ollama backend needs a running
 `ollama` daemon and no keys at all. You can mix and match: install
 several, pick one at launch with `--backend`, and switch mid-session
-with `/model <backend> [model]`.
+with `/model <backend> [model]`. You can call for upgrades or downgrades on
+the fly, `!!` will tell the harness to call its high end model, `??` will
+downgrade to a smaller model.
+
+Out of the box, the defaults are opus-4-7 for high (not the most recent,
+but I personally find it to be a sweet spot) and local ollama for `??`.
 
 ### 1. Install the harness
 

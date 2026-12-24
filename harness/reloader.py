@@ -29,6 +29,7 @@ _PIP_PACKAGE = {
     "gemini": "google-genai",
     "anthropic": "anthropic",
     "openai": "openai",
+    "vercel": "openai",
 }
 
 
@@ -57,6 +58,10 @@ def make_adapter(backend: str, model: str) -> Any:
             from harness.adapters.openai_adapter import OpenAIAdapter
 
             return OpenAIAdapter(model=model)
+        if backend == "vercel":
+            from harness.adapters.vercel_adapter import VercelAdapter
+
+            return VercelAdapter(model=model)
         from harness.adapters.mock_adapter import MockAdapter
 
         return MockAdapter([], name=model)
