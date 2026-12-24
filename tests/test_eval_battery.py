@@ -69,10 +69,14 @@ class EvalBattery(unittest.TestCase):
             self.assertEqual(loop.step("inspect rules"), "read rules")
 
             loop.switch_adapter(second)
+            # Before the new provider replies, every assistant message is foreign.
+            replay = store.active_messages(target_provider=second.provider)
+            assistant_msgs = [m for m in replay if m.get("role") == "assistant"]
+            self.assertTrue(assistant_msgs)
+            self.assertTrue(all("reasoning" not in m for m in assistant_msgs))
+
             self.assertEqual(loop.step("continue"), "switched ok")
             msgs = store.active_messages(target_provider=second.provider)
-            assistant_msgs = [m for m in msgs if m.get("role") == "assistant"]
-            self.assertTrue(all("reasoning" not in m for m in assistant_msgs))
             startup_rules = [
                 m for m in msgs if m["role"] == "user" and "RULE_ALPHA" in m["content"]
             ]
@@ -105,7 +109,9 @@ class EvalBattery(unittest.TestCase):
             kinds = [e.kind for e in store.events()]
             self.assertIn("compaction", kinds)
             active = store.active_messages()
-            self.assertTrue(any("[Compacted" in str(m.get("content", "")) for m in active))
+            self.assertNotIn({"role": "user", "content": "m1"}, active)
+            self.assertEqual(active[-2], {"role": "user", "content": "m3"})
+            self.assertEqual(active[-1]["content"], "three")
 
 
 if __name__ == "__main__":
