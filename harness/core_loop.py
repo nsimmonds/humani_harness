@@ -10,6 +10,7 @@ from .memory_store import LayeredMemoryStore, Memory, MemoryStore, format_memory
 from .rules_loader import RulesLoader
 from .sandbox import CommandResult, CommandRunner
 from .summarize import summarize_assistant_turn
+from .tool_registry import model_tool, tool_menu
 from .tool_result_store import ToolResultStore
 from .ui import strip_ansi
 from .transcript import TranscriptStore, is_memory_load_message

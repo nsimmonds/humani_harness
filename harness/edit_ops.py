@@ -5,10 +5,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from .tool_registry import model_tool
+
 
 EDIT_TOOL_NAME = "edit_file"
 
 
+@model_tool(
+    name=EDIT_TOOL_NAME,
+    brief="Replace an exact substring in a workspace file; include surrounding context to make the match unique.",
+)
 def edit_tool_spec() -> dict[str, Any]:
     return {
         "name": EDIT_TOOL_NAME,
