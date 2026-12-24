@@ -7,7 +7,7 @@ from unittest import mock
 
 from harness.adapters.base import ToolCall, TurnResult
 from harness.adapters.mock_adapter import MockAdapter
-from harness.core_loop import HarnessLoop
+from harness.core_loop import HarnessLoop, _reject_heredoc
 from harness.rules_loader import RulesLoader
 from harness.sandbox import CommandRunner
 from harness.transcript import TranscriptStore, fork_transcript
@@ -151,6 +151,105 @@ class OrphanToolUseHealing(unittest.TestCase):
         self.assertIn("orphan tool_result", healed[1]["content"])
         # No tool-role messages in the output -- nothing to mismatch.
         self.assertFalse(any(m.get("role") == "tool" for m in healed))
+
+
+class ScratchpadSummarySurvivesElision(unittest.TestCase):
+    """The <scratchpad_summary> tag is the durable continuity channel:
+    its content must still be visible to the model on the next turn, even
+    though sibling <scratchpad> blocks are stripped. If this ever breaks,
+    the model loses the one place it was told to write cross-turn rationale."""
+
+    def test_summary_tag_passes_through_while_scratchpad_is_elided(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TranscriptStore(Path(tmp) / "s.jsonl", session_id="sumtag")
+            store.append("turn", {"message": {"role": "user", "content": "go"}})
+            store.append(
+                "turn",
+                {"message": {"role": "assistant", "content": (
+                    "<scratchpad>noisy internal reasoning here</scratchpad>"
+                    "<scratchpad_summary>pursuing hypothesis X because Y</scratchpad_summary>"
+                    " done"
+                )}},
+                provider="ollama", model="qwen3:8b",
+            )
+            assistant = next(m for m in store.active_messages() if m.get("role") == "assistant")
+            self.assertNotIn("noisy internal reasoning", assistant["content"])
+            self.assertIn("[scratchpad elided:", assistant["content"])
+            self.assertIn("<scratchpad_summary>pursuing hypothesis X because Y</scratchpad_summary>",
+                          assistant["content"])
+
+    def test_system_prompt_advertises_the_summary_tag(self) -> None:
+        # If the prompt stops mentioning the tag, models won't use it and
+        # the whole continuity mechanism silently reverts to "write it
+        # outside the scratchpad, pretty please".
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "AGENTS.md").write_text("# rules\n", encoding="utf-8")
+            store = TranscriptStore(root / "s.jsonl", session_id="sp")
+            loop = HarnessLoop(
+                repo_root=root,
+                adapter=MockAdapter([TurnResult(text="ok")]),
+                transcript=store,
+                rules_loader=RulesLoader(root),
+                runner=CommandRunner(root),
+            )
+            prompt = loop._system_prompt()
+            self.assertIn("<scratchpad_summary>", prompt)
+            # The prompt must distinguish the two tags' persistence behavior,
+            # not just mention the new tag in passing.
+            self.assertIn("scratchpad_summary tags are not", prompt)
+
+
+class HeredocGuard(unittest.TestCase):
+    """A truncated heredoc in a model-generated tool call is silently
+    destructive: the shell either hangs on a missing sentinel or runs a
+    half-written payload. We refuse the shape before dispatch and force
+    file writes through edit_file."""
+
+    def test_reject_heredoc_recognizes_common_shapes_and_leaves_normal_commands_alone(self) -> None:
+        # Quoted, unquoted, dash-stripped, and herestring variants all trip the guard.
+        self.assertIsNotNone(_reject_heredoc("cat > f.py << 'PYEOF'\nbody\nPYEOF"))
+        self.assertIsNotNone(_reject_heredoc("cat > f.py <<EOF\nbody\nEOF"))
+        self.assertIsNotNone(_reject_heredoc("cat > f.py <<-END\n\tbody\n\tEND"))
+        self.assertIsNotNone(_reject_heredoc('python <<"PY"\nprint(1)\nPY'))
+        self.assertIsNotNone(_reject_heredoc("grep foo <<< 'bar'"))
+        # Normal commands -- including ones containing `<` or `<<` in quoted
+        # argument text that isn't a redirection -- must not trip.
+        self.assertIsNone(_reject_heredoc("ls -la"))
+        self.assertIsNone(_reject_heredoc("echo 'a < b'"))
+        self.assertIsNone(_reject_heredoc("git log --oneline | head -5"))
+
+    def test_run_command_dispatch_refuses_heredoc_without_invoking_runner(self) -> None:
+        # Integration check: the guard fires at the core_loop seam, so the
+        # sandbox never sees the command and the workspace can't be mangled.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "AGENTS.md").write_text("# rules\n", encoding="utf-8")
+            store = TranscriptStore(root / "s.jsonl", session_id="hd")
+            runner = CommandRunner(root)
+            with mock.patch.object(runner, "run") as run_mock:
+                adapter = MockAdapter([
+                    TurnResult(tool_calls=[ToolCall(
+                        "c1", "run_command",
+                        {"command": "cat > tests/x.py << 'PYEOF'\nprint(1)\nPYEOF"},
+                    )]),
+                    TurnResult(text="ack"),
+                ])
+                loop = HarnessLoop(
+                    repo_root=root,
+                    adapter=adapter,
+                    transcript=store,
+                    rules_loader=RulesLoader(root),
+                    runner=runner,
+                )
+                out = loop.step("write a file")
+            self.assertEqual(out, "ack")
+            run_mock.assert_not_called()
+            # The tool_result the model saw must flag the refusal, not a success.
+            tool_results = [e for e in store.events() if e.kind == "tool_result"]
+            self.assertEqual(len(tool_results), 1)
+            self.assertTrue(tool_results[0].payload.get("is_error"))
+            self.assertIn("heredoc", tool_results[0].payload["content"].lower())
 
 
 if __name__ == "__main__":

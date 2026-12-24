@@ -317,6 +317,35 @@ class ScratchpadFiltering(unittest.TestCase):
         # It should render as normal text, not as scratchpad content.
         self.assertNotIn("thinking", buf.getvalue())
 
+    def test_near_miss_tag_strings_do_not_trigger_scratchpad_state(self) -> None:
+        """The whole bug class this FSM exists to kill: a model writing *about*
+        the tag, in prose or inside backticks, must not transition the watcher
+        into scratchpad mode. Only an exact contiguous match of `<scratchpad>`
+        counts. If this ever regresses, prose that mentions the tag by name
+        will silently vanish from the user's view."""
+        out = self._render(
+            [
+                {"kind": "turn_start", "model": "m"},
+                # All of these contain the string `<scratchpad` somewhere but
+                # none complete `<scratchpad>` as a contiguous literal.
+                {"kind": "text", "delta": "I will refer to `<scratchpad_summary>` here. "},
+                {"kind": "text", "delta": "Also `<scratchpad >` with a space is not a tag. "},
+                {"kind": "text", "delta": "And `<scratchpadX>` isn't either. "},
+                {"kind": "text", "delta": "Final: `<SCRATCHPAD>` wrong case. done."},
+                {"kind": "turn_end", "stop_reason": "end_turn",
+                 "input_tokens": 0, "output_tokens": 0},
+            ]
+        )
+        # Every word of every delta must be visible -- nothing swallowed.
+        self.assertIn("<scratchpad_summary>", out)
+        self.assertIn("<scratchpad >", out)
+        self.assertIn("<scratchpadX>", out)
+        self.assertIn("<SCRATCHPAD>", out)
+        self.assertIn("done.", out)
+        # And no spinner should have activated.
+        self.assertNotIn("thinking", out)
+        self.assertNotIn("did not close", out)
+
     def test_scratchpad_before_tool_call_leaves_clean_line(self) -> None:
         """Spinner cleared before a tool-call line is printed."""
         out = self._render(

@@ -82,7 +82,18 @@ class TextProgress:
         self._in_thinking = False
 
         # Scratchpad state.
-        self._scratch_leftover = ""   # partial tag suffix held across deltas
+        #
+        # `_match_pos` is the length of the currently-matched prefix of the
+        # tag we're hunting for (OPEN when outside a scratchpad, CLOSE when
+        # inside). It walks forward one character at a time. On a mismatch
+        # it falls back to the longest proper border that still matches the
+        # new input -- we compute this by rewinding in `_advance_match`.
+        # This is just the KMP idea, specialized to one fixed string at a
+        # time. The FSM never looks ahead, never searches, never cares what
+        # surrounds the tag (backticks, code fences, prose -- all irrelevant);
+        # it reacts to exactly one byte sequence and nothing else.
+        self._match_pos = 0
+        self._match_buf: list[str] = []  # held chars while match is in progress
         self._in_scratch = False
         self._spinner_idx = 0
         self._spinner_active = False  # a spinner line is currently displayed
@@ -111,11 +122,6 @@ class TextProgress:
             if self._spinner_active:
                 self._clear_spinner_line()
             buffered = "".join(self._scratch_buf)
-            # Strip any partial close-tag suffix we were holding for the
-            # next delta (so "</scratch" doesn't surface mid-reveal).
-            trailing = self._scratch_leftover
-            if trailing and buffered.endswith(trailing):
-                buffered = buffered[: -len(trailing)]
             self._stream_dimmed_scratch(buffered)
             self._scratch_buf.clear()
             self._scratch_buf_len = 0
@@ -172,13 +178,20 @@ class TextProgress:
         provider = event.get("provider") or "?"
         self._write(self._dim(f"→ premium: {provider}/{model}\n"))
 
+    def _on_downgrade(self, event: dict[str, Any]) -> None:
+        """Display the one-shot downgrade swap when `??` is used at the REPL."""
+        model = event.get("model") or "?"
+        provider = event.get("provider") or "?"
+        self._write(self._dim(f"→ downgrade: {provider}/{model}\n"))
+
     def _on_turn_start(self, event: dict[str, Any]) -> None:
         self._tool_name.clear()
         self._tool_args_buf.clear()
         self._tool_printed.clear()
         self._in_text = False
         self._in_thinking = False
-        self._scratch_leftover = ""
+        self._match_pos = 0
+        self._match_buf.clear()
         self._in_scratch = False
         self._spinner_active = False
         self._scratch_buf.clear()
@@ -193,47 +206,85 @@ class TextProgress:
         self._feed_text(delta)
 
     # ---- Scratchpad state machine --------------------------------------
+    #
+    # Character-by-character FSM. Each incoming character either:
+    #   - advances our match into the current target tag (OPEN or CLOSE),
+    #   - completes the target tag (transition in/out of scratch), or
+    #   - fails the match, at which point any partially-matched characters
+    #     are flushed as ordinary content and we start over.
+    #
+    # The FSM has no notion of surrounding context (backticks, code fences,
+    # prose, nesting). It reacts to exactly one byte sequence at a time and
+    # nothing else. This is the point: the model cannot induce harness state
+    # changes except by emitting that exact sequence contiguously.
 
     def _feed_text(self, delta: str) -> None:
-        """Process a text delta, routing content to normal output or scratchpad
-        handling based on surrounding `<scratchpad>...</scratchpad>` tags.
-        Partial tags at a chunk boundary are buffered in `_scratch_leftover`.
-        """
-        buf = self._scratch_leftover + delta
-        self._scratch_leftover = ""
+        for ch in delta:
+            self._feed_char(ch)
 
-        while buf:
-            if self._in_scratch:
-                idx = buf.find(self._SCRATCH_CLOSE)
-                if idx >= 0:
-                    # Close tag fully present. Emit the content up to it, then exit.
-                    self._emit_scratch_content(buf[:idx])
-                    buf = buf[idx + len(self._SCRATCH_CLOSE):]
-                    self._exit_scratch()
-                    continue
-                # No close tag. Hold any partial close suffix for next delta.
-                hold = _partial_suffix_len(buf, self._SCRATCH_CLOSE)
-                if hold:
-                    self._emit_scratch_content(buf[:-hold])
-                    self._scratch_leftover = buf[-hold:]
-                else:
-                    self._emit_scratch_content(buf)
-                return
+    def _current_target(self) -> str:
+        return self._SCRATCH_CLOSE if self._in_scratch else self._SCRATCH_OPEN
 
-            # Not in scratchpad: look for an open tag.
-            idx = buf.find(self._SCRATCH_OPEN)
-            if idx >= 0:
-                self._emit_normal(buf[:idx])
-                buf = buf[idx + len(self._SCRATCH_OPEN):]
-                self._enter_scratch()
-                continue
-            hold = _partial_suffix_len(buf, self._SCRATCH_OPEN)
-            if hold:
-                self._emit_normal(buf[:-hold])
-                self._scratch_leftover = buf[-hold:]
-            else:
-                self._emit_normal(buf)
+    def _emit_current(self, text: str) -> None:
+        """Dispatch content to either normal or scratch output depending on
+        which side of a tag the FSM currently sits on."""
+        if not text:
             return
+        if self._in_scratch:
+            self._emit_scratch_content(text)
+        else:
+            self._emit_normal(text)
+
+    def _feed_char(self, ch: str) -> None:
+        target = self._current_target()
+        # Fast path: no match in progress and this char doesn't start one.
+        if self._match_pos == 0 and ch != target[0]:
+            self._emit_current(ch)
+            return
+
+        # Char extends the current partial match.
+        if ch == target[self._match_pos]:
+            self._match_buf.append(ch)
+            self._match_pos += 1
+            if self._match_pos == len(target):
+                # Full tag matched. Discard the held buffer (it's the tag
+                # itself, not content) and flip state.
+                self._match_buf.clear()
+                self._match_pos = 0
+                if self._in_scratch:
+                    self._exit_scratch()
+                else:
+                    self._enter_scratch()
+            return
+
+        # Mismatch. The characters we held were a false alarm -- they belong
+        # in the output as-is. Flush them, then retry this character from a
+        # clean state (it might itself start a new match, e.g. the "<" in
+        # "<<scratchpad>").
+        held = "".join(self._match_buf)
+        self._match_buf.clear()
+        self._match_pos = 0
+        self._emit_current(held)
+        # Retry: the current char may begin a fresh match.
+        if ch == target[0]:
+            self._match_buf.append(ch)
+            self._match_pos = 1
+        else:
+            self._emit_current(ch)
+
+    def _flush_pending_match(self) -> None:
+        """Emit any in-progress partial match as ordinary content.
+
+        Called at turn boundaries so a partial tag held across the end of a
+        stream (e.g. model stopped after emitting "</scratch") doesn't get
+        silently dropped.
+        """
+        if not self._match_buf:
+            return
+        held = "".join(self._match_buf)
+        self._match_buf.clear()
+        self._match_pos = 0
+        self._emit_current(held)
 
     def _emit_normal(self, text: str) -> None:
         if not text:
@@ -308,7 +359,7 @@ class TextProgress:
     def _draw_spinner(self) -> None:
         frame = self._SPINNER_FRAMES[self._spinner_idx % len(self._SPINNER_FRAMES)]
         self._spinner_idx += 1
-        body = f"{frame} thinking…"
+        body = f"{frame} thinking… (ctrl-b to show)"
         # `\r` overwrites the same line on each advance; no newline until exit.
         self._write(f"\r{self._dim(body)}")
         self._spinner_active = True
@@ -320,7 +371,9 @@ class TextProgress:
         if self.color:
             self._write("\r\x1b[2K")
         else:
-            self._write("\r" + " " * 20 + "\r")
+            # Width covers the longest spinner line we draw; adjust if the
+            # body in _draw_spinner grows.
+            self._write("\r" + " " * 40 + "\r")
         self._spinner_active = False
 
     def _on_thinking(self, event: dict[str, Any]) -> None:
@@ -365,6 +418,9 @@ class TextProgress:
         self._maybe_print_tool(tid, force=True)
 
     def _on_turn_end(self, event: dict[str, Any]) -> None:
+        # Any characters held mid-match at end of stream were a partial tag
+        # that never completed -- flush them as content so nothing is lost.
+        self._flush_pending_match()
         # If the model opened <scratchpad> and never closed it, reveal what
         # we would have otherwise hidden. Common with Qwen-class models that
         # wrap entire replies in <scratchpad>; without this the user sees a
@@ -376,14 +432,10 @@ class TextProgress:
                 "(scratchpad did not close; revealing buffered content)\n"
             ))
             buffered = "".join(self._scratch_buf)
-            trailing = self._scratch_leftover
-            if trailing and buffered.endswith(trailing):
-                buffered = buffered[: -len(trailing)]
             self._stream_dimmed_scratch(buffered)
             self._scratch_buf.clear()
             self._scratch_buf_len = 0
             self._in_scratch = False
-            self._scratch_leftover = ""
         self._close_inline_streams()
         stop = event.get("stop_reason") or ""
         tokens_in = event.get("input_tokens") or 0
@@ -445,18 +497,6 @@ class TextProgress:
         if len(s) > self._MAX_PREVIEW_VALUE:
             s = s[: self._MAX_PREVIEW_VALUE - 1] + "…"
         return s
-
-
-def _partial_suffix_len(buf: str, token: str) -> int:
-    """Return the length k of the longest suffix of `buf` that is a proper
-    prefix of `token` (0 < k < len(token)). Used to hold a partial tag match
-    across streaming chunk boundaries so we don't miss or split tags.
-    """
-    max_k = min(len(buf), len(token) - 1)
-    for k in range(max_k, 0, -1):
-        if buf.endswith(token[:k]):
-            return k
-    return 0
 
 
 def make_progress(

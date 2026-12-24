@@ -79,6 +79,7 @@ def rebuild_loop(
     approve_command: Any = None,
     approve_memory_write: Any = None,
     memory_store: Any = None,
+    tool_result_store: Any = None,
     reload: bool = True,
 ) -> Any:
     """Re-instantiate HarnessLoop from current modules, preserving session & history.
@@ -107,4 +108,5 @@ def rebuild_loop(
         approve_command=approve_command,
         approve_memory_write=approve_memory_write,
         memory_store=memory_store,
+        tool_result_store=tool_result_store,
     )

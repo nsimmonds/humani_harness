@@ -70,6 +70,7 @@ humani_harness checkout.
 Pass `--color` / `--no-color` to force the harness UI colors on or off; without either, it enables them on a TTY and respects `NO_COLOR`.
 - `/reload` — hot-reload `harness.*` modules from disk and rebuild the loop while keeping the same session transcript
 - `/model <gemini|anthropic|mock> [model_name]` — swap adapters mid-session
+- `/subagent <prompt>` — run an isolated child using the `??` model settings (`HUMANI_DOWNGRADE_BACKEND` and `HUMANI_DOWNGRADE_MODEL`). The child can list directories and read text files within the workspace, but cannot run commands or edit files. It can propose edits in its reply for you to pass to the parent. The REPL prints the reply and child transcript path without adding either to the parent model's context. If you configure a hosted backend, workspace content the child reads may be sent to that provider.
 - `/fork [event_id]` — branch the current JSONL transcript
 - `/session` — show active session ID, file path, and event count
 - `/quit` (or `exit`) — exit

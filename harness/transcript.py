@@ -14,6 +14,7 @@ EventKind = Literal[
     "turn", "tool_result", "edit", "compaction", "external_run",
     "truncated", "shell", "scratchpad_summary",
     "memory_load", "memory_write",
+    "subagent_spawn",
 ]
 
 
@@ -28,6 +29,13 @@ _SCRATCH_RE = re.compile(
     r"<scratchpad>.*?(?:</scratchpad>|\Z)",
     re.DOTALL,
 )
+
+# Total rendered size cap for a single tool_result (head + recall suffix).
+# Picked large enough to swallow most run_command outputs and short file
+# reads whole (so the model doesn't round-trip through recall_tool_result
+# for things it would have digested in one pass), small enough that a 30KB
+# read_file dump collapses to a hard-bounded 2KB.
+_TOOL_RESULT_TOTAL_CHARS = 2048
 
 
 def _elide_scratchpad(
@@ -107,6 +115,9 @@ def render_memory_load_event(payload: dict[str, Any]) -> str:
         mid = m.get("id", "?")
         body = m.get("body", "")
         hints = m.get("hints") or []
+        # Hash ids are globally unique across stores; no scope prefix needed.
+        # The `scope` field still rides in the payload for audit, but we
+        # don't render it inline -- the hint menu + id is the whole handle.
         hint_str = f" [{', '.join(hints)}]" if hints else ""
         lines.append(f"#{mid}{hint_str} {body}")
     return "\n".join(lines)
@@ -196,7 +207,12 @@ class TranscriptStore:
                 out.append(TranscriptEvent(**json.loads(line)))
         return out
 
-    def active_messages(self, target_provider: str | None = None) -> list[dict[str, Any]]:
+    def active_messages(
+        self,
+        target_provider: str | None = None,
+        *,
+        truncate_tool_results: bool = False,
+    ) -> list[dict[str, Any]]:
         all_events = self.events()
         start_idx = 0
         checkpoint_messages: list[dict[str, Any]] = []
@@ -269,12 +285,34 @@ class TranscriptStore:
                     {"role": "user", "content": render_memory_load_event(ev.payload)}
                 )
             elif ev.kind == "tool_result":
+                content = ev.payload["content"]
+                tool_call_id = ev.payload["tool_call_id"]
+                # Brain-dead 2KB truncation with a recall affordance.
+                # No special-case for errors, no newline cut, no utf8 care.
+                # Budget is the TOTAL rendered size (head + suffix), not
+                # head alone -- so the per-tool-result bytes we send are
+                # bounded by _TOOL_RESULT_TOTAL_CHARS no matter how long
+                # the tool_call_id is. The recall_tool_result tool handler
+                # is only registered when the K/V store is wired, which is
+                # the same condition that enables this flag.
+                if (
+                    truncate_tool_results
+                    and isinstance(content, str)
+                    and len(content) > _TOOL_RESULT_TOTAL_CHARS
+                ):
+                    suffix = (
+                        f'\n[results longer than 2KB, pull the the full '
+                        f'result into your scratchpad with '
+                        f'recall_tool_result(tool_id="{tool_call_id}")]'
+                    )
+                    head_budget = max(0, _TOOL_RESULT_TOTAL_CHARS - len(suffix))
+                    content = content[:head_budget] + suffix
                 messages.append(
                     {
                         "role": "tool",
-                        "tool_call_id": ev.payload["tool_call_id"],
+                        "tool_call_id": tool_call_id,
                         "name": ev.payload["name"],
-                        "content": ev.payload["content"],
+                        "content": content,
                         "is_error": ev.payload.get("is_error", False),
                     }
                 )

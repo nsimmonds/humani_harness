@@ -1,15 +1,33 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, Callable
 
 from .adapters.base import ModelAdapter, OnEvent
-from .memory_store import Memory, MemoryStore
+from .memory_store import LayeredMemoryStore, Memory, MemoryStore, format_memory_id
 from .rules_loader import RulesLoader
 from .sandbox import CommandResult, CommandRunner
 from .summarize import summarize_assistant_turn
+from .tool_result_store import ToolResultStore
 from .ui import strip_ansi
 from .transcript import TranscriptStore, is_memory_load_message
+
+
+# `<<WORD`, `<< WORD`, `<<-WORD`, `<<'WORD'`, `<<"WORD"`, and the `<<<` (herestring)
+# variant all parse as redirection operators that need an inline body. We refuse
+# the shape regardless of whether the body is actually truncated -- the point
+# is to make this failure mode impossible, not to catch it after the fact.
+_HEREDOC_RE = re.compile(r"<<-?\s*[\"']?\w+[\"']?|<<<")
+
+
+def _reject_heredoc(cmd: str) -> str | None:
+    """Return a human-readable reason if `cmd` contains a heredoc/herestring,
+    else None. Called before dispatching `run_command` tool calls."""
+    m = _HEREDOC_RE.search(cmd)
+    if m is None:
+        return None
+    return f"contains shell heredoc/herestring ({m.group(0)!r})"
 
 
 class HarnessLoop:
@@ -25,7 +43,8 @@ class HarnessLoop:
         approve_memory_write: Callable[[str, list[str]], bool] | None = None,
         max_read_chars: int = 32_000,
         on_event: OnEvent | None = None,
-        memory_store: MemoryStore | None = None,
+        memory_store: "MemoryStore | LayeredMemoryStore | None" = None,
+        tool_result_store: ToolResultStore | None = None,
     ) -> None:
         self.repo_root = repo_root.resolve()
         self.adapter = adapter
@@ -40,6 +59,12 @@ class HarnessLoop:
         # None disables all memory behavior (no hints block, no load events,
         # recall/remember tools unavailable). Production always wires it.
         self.memory_store = memory_store
+        # Session-scoped K/V for full tool-result bodies. When wired, the
+        # context renderer truncates tool_result content aggressively and
+        # the model uses `recall_tool_result` to pull full bodies back in.
+        # When None, tool_result content is passed to the model verbatim
+        # (legacy behavior; useful in tests and for comparison).
+        self.tool_result_store = tool_result_store
         self.touched_paths: list[Path] = []
         self.last_input_tokens: int = 0
         # Marker: have we emitted a startup memory_load yet? `step()` checks
@@ -104,7 +129,16 @@ class HarnessLoop:
 
     @staticmethod
     def _memory_to_payload(m: Memory) -> dict[str, Any]:
-        return {"id": m.id, "body": m.body, "hints": list(m.hints)}
+        # `scope` rides along for audit purposes (which store wrote this).
+        # The display layer no longer uses it -- hash ids are globally
+        # unique -- but keeping it in the payload means a future viewer
+        # can filter/group by scope without re-deriving it.
+        return {
+            "id": m.id,
+            "body": m.body,
+            "hints": list(m.hints),
+            "scope": m.scope,
+        }
 
     def _memory_hints_block(self) -> str:
         """Render the always-on hint menu for the system prompt.
@@ -148,6 +182,25 @@ class HarnessLoop:
                 },
             },
         ]
+        if self.tool_result_store is not None:
+            # Advertised only when the K/V is wired. The context renderer
+            # pairs this with a truncation suffix on every >2KB tool_result
+            # so the model always knows the recall path exists.
+            tools.append({
+                "name": "recall_tool_result",
+                "description": (
+                    "Fetch the full body of a prior tool_result by its "
+                    "tool_call_id. Use when a tool_result in your context "
+                    "was truncated and you need the full text. Put the "
+                    "recalled content into a <scratchpad> so it's elided "
+                    "on the next turn rather than bloating context."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {"tool_id": {"type": "string"}},
+                    "required": ["tool_id"],
+                },
+            })
         if self.memory_store is not None:
             # Memory tools are advertised only when a store is wired.
             # The matching hint menu in the system prompt tells the model
@@ -160,6 +213,13 @@ class HarnessLoop:
                         "full memory text; `hints` are short pointer labels "
                         "(words or phrases, lowercased) used later to recall "
                         "this memory. Omit hints for always-on facts. "
+                        "`scope` picks between a per-repo store "
+                        "(`.humani/memory.db` in the workspace) and the "
+                        "global user store (`~/.humani/memory.db`). Default: "
+                        "repo if this workspace has a repo store, else user. "
+                        "Use `scope=\"user\"` for facts that cross projects "
+                        "(terminal quirks, model preferences); use `scope="
+                        "\"repo\"` for project-specific facts. "
                         "The user is asked to approve every write."
                     ),
                     "parameters": {
@@ -169,6 +229,10 @@ class HarnessLoop:
                             "hints": {
                                 "type": "array",
                                 "items": {"type": "string"},
+                            },
+                            "scope": {
+                                "type": "string",
+                                "enum": ["repo", "user"],
                             },
                         },
                         "required": ["body"],
@@ -199,9 +263,17 @@ class HarnessLoop:
         rules_block = self.rules_loader.render_system_block(self.touched_paths)
         hints_block = self._memory_hints_block()
         sections = [
-            "You are operating inside a model-agnostic local coding harness.",
+            "You are a model-agnostic local coding harness.",
             "Internal hidden reasoning traces are not persisted across turns.",
-            "Use visible <scratchpad>...</scratchpad> reasoning before acting when helpful.",
+            "Use visible <scratchpad>...</scratchpad> reasoning before acting.",
+            # Scratchpads get elided before the next turn (they were the model's
+            # own prior reasoning; see rule #1 in AGENTS.md). The scratchpad_summary
+            # tag is the durable continuity channel: it is NOT elided, so anything
+            # restated inside it survives into the next turn.
+            "If reasoning in your scratchpad needs to carry over to the next turn "
+            "(e.g. 'currently pursuing hypothesis X because Y'), summarize it in a "
+            "<scratchpad_summary>...</scratchpad_summary> tag. Scratchpads are "
+            "elided between turns; scratchpad_summary tags are not.",
             "",
             rules_block,
         ]
@@ -252,6 +324,14 @@ class HarnessLoop:
             provider=self.adapter.provider,
             model=self.adapter.name,
         )
+        # Mirror the full body into the K/V store so `recall_tool_result`
+        # can fetch it later. Best-effort: a store failure here must not
+        # break the loop (the JSONL still has the full content).
+        if self.tool_result_store is not None:
+            try:
+                self.tool_result_store.put(call_id, name, content, is_error)
+            except Exception:
+                pass
 
     def _dispatch_tool(
         self,
@@ -294,6 +374,23 @@ class HarnessLoop:
 
         if name == "run_command":
             cmd = arguments["command"]
+            # Heredocs in model-generated commands are a known footgun:
+            # if the model's tool-call argument gets truncated mid-stream
+            # (output-cap, serialization quirk, adapter bug), the here-doc
+            # body loses its closing sentinel and the shell either hangs
+            # waiting for EOF or runs a half-written payload. The resulting
+            # damage is silent -- the transcript keeps advancing while the
+            # workspace file is left in a mangled state. Refuse the shape
+            # entirely and steer the model toward edit_file.
+            heredoc_reason = _reject_heredoc(cmd)
+            if heredoc_reason is not None:
+                return (
+                    f"run_command refused: {heredoc_reason}. "
+                    "Use edit_file for file writes; heredocs in tool calls "
+                    "are unsafe because truncation can leave the shell "
+                    "waiting on an EOF that never arrives.",
+                    True,
+                )
             if self.approve_command and not self.approve_command(cmd):
                 return f"Command rejected by user: {cmd}", True
             res = self.runner.run(cmd)
@@ -322,16 +419,33 @@ class HarnessLoop:
                 hints = [str(h) for h in raw_hints if isinstance(h, (str, int, float))]
             if not body:
                 return "remember: body is required and must be non-empty", True
+            # Scope is optional and only meaningful on a LayeredMemoryStore.
+            # Plain MemoryStore silently ignores it (its `remember` doesn't
+            # accept the kwarg) -- surface a clear error instead of falling
+            # through to a TypeError.
+            raw_scope = arguments.get("scope")
+            if raw_scope is not None and raw_scope not in ("repo", "user"):
+                return (
+                    f"remember: scope must be 'repo' or 'user' (got {raw_scope!r})",
+                    True,
+                )
             if self.approve_memory_write and not self.approve_memory_write(body, hints):
                 return "remember: rejected by user", True
             try:
-                mem = self.memory_store.remember(
-                    body,
-                    hints,
+                write_kwargs: dict[str, Any] = dict(
                     source_event_id=source_event_id,
                     source_provider=self.adapter.provider,
                     source_model=self.adapter.name,
                 )
+                if isinstance(self.memory_store, LayeredMemoryStore):
+                    write_kwargs["scope"] = raw_scope
+                elif raw_scope is not None:
+                    return (
+                        "remember: this session has no layered memory store; "
+                        "`scope` is only meaningful when a repo store exists",
+                        True,
+                    )
+                mem = self.memory_store.remember(body, hints, **write_kwargs)
             except ValueError as exc:
                 return f"remember: {exc}", True
             # Log the write for audit. source_event_id ties the memory back
@@ -342,6 +456,7 @@ class HarnessLoop:
                 "memory_write",
                 {
                     "memory_id": mem.id,
+                    "scope": mem.scope,
                     "body": mem.body,
                     "hints": list(mem.hints),
                     "source_event_id": source_event_id,
@@ -349,7 +464,11 @@ class HarnessLoop:
                 provider=self.adapter.provider,
                 model=self.adapter.name,
             )
-            return f"Saved memory #{mem.id} with hints {list(mem.hints)}.", False
+            return (
+                f"Saved memory {format_memory_id(mem)} "
+                f"with hints {list(mem.hints)}.",
+                False,
+            )
 
         if name == "recall" and self.memory_store is not None:
             raw_hints = arguments.get("hints")
@@ -371,8 +490,17 @@ class HarnessLoop:
             lines = [f"Recalled {len(mems)} memor{'y' if len(mems)==1 else 'ies'}:"]
             for m in mems:
                 hint_str = f" [{', '.join(m.hints)}]" if m.hints else ""
-                lines.append(f"#{m.id}{hint_str} {m.body}")
+                lines.append(f"{format_memory_id(m)}{hint_str} {m.body}")
             return "\n".join(lines), False
+
+        if name == "recall_tool_result" and self.tool_result_store is not None:
+            tool_id = str(arguments.get("tool_id") or "").strip()
+            if not tool_id:
+                return "recall_tool_result: tool_id is required", True
+            content = self.tool_result_store.get(tool_id)
+            if content is None:
+                return f"recall_tool_result: no stored result for {tool_id}", True
+            return content, False
 
         return f"Unknown tool: {name}", True
 
@@ -390,8 +518,12 @@ class HarnessLoop:
             {"message": {"role": "user", "content": user_text}},
         )
 
+        truncate_tr = self.tool_result_store is not None
         for turn_idx in range(max_turns):
-            messages = self.transcript.active_messages(target_provider=self.adapter.provider)
+            messages = self.transcript.active_messages(
+                target_provider=self.adapter.provider,
+                truncate_tool_results=truncate_tr,
+            )
             if self.adapter.should_compact(messages, self.last_input_tokens):
                 # Strip any stale memory_load messages before compacting --
                 # the post-compaction load (appended immediately below)
@@ -413,7 +545,8 @@ class HarnessLoop:
                 # reopens, and rebuild `messages` so this turn sees it.
                 self._emit_memory_load("compaction")
                 messages = self.transcript.active_messages(
-                    target_provider=self.adapter.provider
+                    target_provider=self.adapter.provider,
+                    truncate_tool_results=truncate_tr,
                 )
 
             tools = self._base_tools() + [self.adapter.edit_tool_spec()]
