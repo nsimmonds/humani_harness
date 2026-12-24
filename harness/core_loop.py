@@ -175,10 +175,21 @@ class HarnessLoop:
             },
             {
                 "name": "read_file",
-                "description": "Read a UTF-8 text file relative to the workspace root.",
+                "description": (
+                    "Read a UTF-8 text file relative to the workspace root. "
+                    "Optional `start_line` and `end_line` (1-indexed, inclusive) "
+                    "return only that slice; without them the whole file is "
+                    "returned. When a slice is requested the result is prefixed "
+                    "with `[read_file <path> lines X-Y of N]` so you can tell "
+                    "the range was honored."
+                ),
                 "parameters": {
                     "type": "object",
-                    "properties": {"path": {"type": "string"}},
+                    "properties": {
+                        "path": {"type": "string"},
+                        "start_line": {"type": "integer"},
+                        "end_line": {"type": "integer"},
+                    },
                     "required": ["path"],
                 },
             },
@@ -369,6 +380,21 @@ class HarnessLoop:
                 return f"File not found: {rel}", True
             self.touched_paths.append(target)
             content = target.read_text(encoding="utf-8")
+            start = arguments.get("start_line")
+            end = arguments.get("end_line")
+            if start is not None or end is not None:
+                lines = content.splitlines(keepends=True)
+                total = len(lines)
+                # 1-indexed, inclusive; clamp into range so a nonsense argument
+                # returns an empty slice with a clear header instead of an error.
+                s = max(1, int(start) if start is not None else 1)
+                e = min(total, int(end) if end is not None else total)
+                sliced = "".join(lines[s - 1 : e]) if s <= e else ""
+                # The header is the whole point: it tells the model the range
+                # was honored and what it got back, so a 2KB-truncated preview
+                # downstream can't be mistaken for "the tool ignored my range."
+                header = f"[read_file {rel} lines {s}-{e} of {total}]\n"
+                return self._truncate_read(header + sliced, rel), False
             return self._truncate_read(content, rel), False
 
         if name == "run_command":
