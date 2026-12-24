@@ -292,16 +292,12 @@ class TranscriptStore:
             elif ev.kind == "tool_result":
                 content = ev.payload["content"]
                 tool_call_id = ev.payload["tool_call_id"]
-                # Brain-dead 2KB truncation with a recall affordance.
-                # No special-case for errors, no newline cut, no utf8 care.
-                # Budget is the TOTAL rendered size (head + suffix), not
-                # head alone -- so the per-tool-result bytes we send are
-                # bounded by _TOOL_RESULT_TOTAL_CHARS no matter how long
-                # the tool_call_id is. The recall_tool_result tool handler
-                # is only registered when the K/V store is wired, which is
-                # the same condition that enables this flag.
+                name = ev.payload["name"]
+                # Cap ordinary results, including the recall hint. Recall
+                # must return the full stored result, not another preview.
                 if (
                     truncate_tool_results
+                    and name != "recall_tool_result"
                     and isinstance(content, str)
                     and len(content) > _TOOL_RESULT_TOTAL_CHARS
                 ):
