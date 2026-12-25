@@ -14,8 +14,9 @@ from typing import Any
 from .edit_ops import resolve_in_repo
 
 
-# Leave space below the transcript's 2 Ki-character tool-result preview.
-_PAGE_CHARS = 1800
+# Leave space below the transcript's 1 KB tool-result cap for the recall
+# pointer suffix (~160 chars including the tool_call_id).
+_PAGE_CHARS = 860
 _LINE_PREVIEW_CHARS = 300
 _MAX_RAW_BYTES = 8 * 1024 * 1024
 _MAX_STORED_BYTES = 2 * 1024 * 1024

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import re
@@ -39,8 +40,8 @@ def strip_scratchpads(text: str) -> str:
 # Picked large enough to swallow most run_command outputs and short file
 # reads whole (so the model doesn't round-trip through recall_tool_result
 # for things it would have digested in one pass), small enough that a 30KB
-# read_file dump collapses to a hard-bounded 2KB.
-_TOOL_RESULT_TOTAL_CHARS = 2048
+# read_file dump collapses to a hard-bounded 1KB.
+_TOOL_RESULT_TOTAL_CHARS = 1024
 
 
 def _elide_scratchpad(
@@ -191,16 +192,98 @@ class TranscriptStore:
             fh.write(json.dumps(asdict(event), ensure_ascii=False) + "\n")
         return event
 
-    def events(self) -> list[TranscriptEvent]:
-        if not self.path.exists():
-            return []
-        out: list[TranscriptEvent] = []
-        with self.path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
+    def _archive_paths(self) -> list[Path]:
+        """Archived prefixes for this session, oldest first.
+
+        Archives are named `<session>.jsonl.<N>.gz` with an increasing N, so
+        a plain lexicographic sort would put `.10` before `.2`; sort on the
+        numeric suffix instead.
+        """
+        by_num: list[tuple[int, Path]] = []
+        for p in self.path.parent.glob(self.path.name + ".*.gz"):
+            suffix = p.name[len(self.path.name) + 1 : -len(".gz")]
+            if suffix.isdigit():
+                by_num.append((int(suffix), p))
+        by_num.sort()
+        return [p for _, p in by_num]
+
+    def _next_archive_path(self) -> Path:
+        existing = self._archive_paths()
+        n = 1
+        if existing:
+            last = existing[-1].name[len(self.path.name) + 1 : -len(".gz")]
+            n = int(last) + 1
+        return self.path.parent / f"{self.path.name}.{n}.gz"
+
+    def archive_prefix(self, *, before_event_id: str | None = None) -> Path | None:
+        """Gzip everything from the start of the live file up to the cut point.
+
+        The cut point is the line carrying `before_event_id` (exclusive) when
+        given, otherwise every line currently in the live file is archived.
+        The live file is rewritten to contain only the remainder, so it stays
+        small and `append()` stays cheap. Returns the archive path, or None if
+        there was nothing to archive.
+        """
+        lines: list[str] = []
+        if self.path.is_file():
+            with self.path.open("r", encoding="utf-8") as fh:
+                lines = [ln for ln in fh if ln.strip()]
+        if not lines:
+            return None
+
+        cut = len(lines)
+        if before_event_id is not None:
+            cut = 0
+            found = False
+            for i, ln in enumerate(lines):
+                try:
+                    rec = json.loads(ln)
+                except json.JSONDecodeError:
                     continue
-                out.append(TranscriptEvent(**json.loads(line)))
+                if rec.get("event_id") == before_event_id:
+                    cut = i
+                    found = True
+                    break
+            if not found:
+                return None
+        if cut == 0:
+            return None
+
+        archive = self._next_archive_path()
+        with gzip.open(archive, "wt", encoding="utf-8") as gz:
+            gz.writelines(lines[:cut])
+        with self.path.open("w", encoding="utf-8") as fh:
+            fh.writelines(lines[cut:])
+        return archive
+
+    def events(self) -> list[TranscriptEvent]:
+        """All events for this session, oldest first: archives then live file.
+
+        Archives hold prefixes cut off at compaction time. Merging them back
+        here keeps every reader (`active_messages`, `/reveal`, `/fork`,
+        summary lookup, event counts) seeing the full history unchanged.
+        """
+        out: list[TranscriptEvent] = []
+        sources: list[tuple[Path, bool]] = [
+            (p, True) for p in self._archive_paths()
+        ]
+        if self.path.exists():
+            sources.append((self.path, False))
+        for path, compressed in sources:
+            opener = (
+                (lambda p=path: gzip.open(p, "rt", encoding="utf-8"))
+                if compressed
+                else (lambda p=path: p.open("r", encoding="utf-8"))
+            )
+            with opener() as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        out.append(TranscriptEvent(**json.loads(line)))
+                    except json.JSONDecodeError:
+                        continue
         return out
 
     def active_messages(
@@ -297,7 +380,7 @@ class TranscriptStore:
                     and len(content) > _TOOL_RESULT_TOTAL_CHARS
                 ):
                     suffix = (
-                        f'\n[results longer than 2KB, pull the the full '
+                        f'\n[results longer than 1KB, pull the the full '
                         f'result into your scratchpad with '
                         f'recall_tool_result(tool_id="{tool_call_id}")]'
                     )
@@ -390,23 +473,34 @@ def fork_transcript(
 ) -> Path:
     fork_id = new_session_id or uuid.uuid4().hex[:12]
     dest = source.with_name(f"{fork_id}.jsonl")
+    # Read the whole session through the store so any gzipped prefixes from
+    # compaction are included; slicing the live file alone would lose history
+    # that predates the most recent checkpoint.
+    store = TranscriptStore(source, session_id=fork_id)
+    events = store.events()
     if up_to_event_id is None:
+        if store._archive_paths():
+            lines_out: list[str] = []
+            for ev in events:
+                rec = asdict(ev)
+                rec["session_id"] = fork_id
+                lines_out.append(json.dumps(rec, ensure_ascii=False) + "\n")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with dest.open("w", encoding="utf-8") as dst:
+                dst.writelines(lines_out)
+            return dest
         shutil.copy2(source, dest)
         return dest
 
     matched = False
     lines_out: list[str] = []
-    with source.open("r", encoding="utf-8") as src:
-        for line in src:
-            stripped = line.strip()
-            if not stripped:
-                continue
-            rec = json.loads(stripped)
-            rec["session_id"] = fork_id
-            lines_out.append(json.dumps(rec, ensure_ascii=False) + "\n")
-            if rec.get("event_id") == up_to_event_id:
-                matched = True
-                break
+    for ev in events:
+        rec = asdict(ev)
+        rec["session_id"] = fork_id
+        lines_out.append(json.dumps(rec, ensure_ascii=False) + "\n")
+        if rec.get("event_id") == up_to_event_id:
+            matched = True
+            break
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     with dest.open("w", encoding="utf-8") as dst:

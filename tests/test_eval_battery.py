@@ -113,6 +113,82 @@ class EvalBattery(unittest.TestCase):
             self.assertEqual(active[-2], {"role": "user", "content": "m3"})
             self.assertEqual(active[-1]["content"], "three")
 
+    def test_compaction_archives_prefix_and_events_still_return_everything(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "s.jsonl"
+            store = TranscriptStore(path, session_id="arch")
+            for i in range(5):
+                store.append("turn", {"message": {"role": "user", "content": f"m{i}"}})
+            cut = store.append("compaction", {"messages": []})
+            store.append("turn", {"message": {"role": "user", "content": "after"}})
+            full_before = [e.event_id for e in store.events()]
+
+            archive = store.archive_prefix(before_event_id=cut.event_id)
+            self.assertIsNotNone(archive)
+            self.assertTrue(archive.name.endswith(".jsonl.1.gz"))
+
+            # Live file holds only the compaction event and what follows it.
+            live_lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(live_lines), 2)
+            self.assertIn("after", live_lines[-1])
+
+            # events() still returns the full history in order.
+            self.assertEqual([e.event_id for e in store.events()], full_before)
+            self.assertEqual(store.events()[0].payload["message"]["content"], "m0")
+
+    def test_second_archive_gets_next_number_and_merges_in_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = TranscriptStore(root / "s.jsonl", session_id="multi")
+            store.append("turn", {"message": {"role": "user", "content": "a"}})
+            c1 = store.append("compaction", {"messages": []})
+            store.append("turn", {"message": {"role": "user", "content": "b"}})
+            c2 = store.append("compaction", {"messages": []})
+            store.append("turn", {"message": {"role": "user", "content": "c"}})
+
+            a1 = store.archive_prefix(before_event_id=c1.event_id)
+            # Archive up to c2 now spans the first archive's remainder too.
+            a2 = store.archive_prefix(before_event_id=c2.event_id)
+            self.assertTrue(a1.name.endswith(".jsonl.1.gz"))
+            self.assertTrue(a2.name.endswith(".jsonl.2.gz"))
+
+            contents = [
+                e.payload["message"]["content"]
+                for e in store.events()
+                if e.kind == "turn"
+            ]
+            self.assertEqual(contents, ["a", "b", "c"])
+
+    def test_archive_prefix_without_cut_archives_whole_live_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = TranscriptStore(root / "s.jsonl", session_id="whole")
+            store.append("turn", {"message": {"role": "user", "content": "x"}})
+            archive = store.archive_prefix()
+            self.assertIsNotNone(archive)
+            self.assertFalse(store.events()[0].kind != "turn")
+            self.assertEqual(store.events()[0].payload["message"]["content"], "x")
+            self.assertIsNone(store.archive_prefix())  # nothing left to archive
+
+    def test_fork_includes_archived_events(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_path = root / "s.jsonl"
+            store = TranscriptStore(src_path, session_id="forkme")
+            store.append("turn", {"message": {"role": "user", "content": "old"}})
+            cut = store.append("compaction", {"messages": []})
+            store.append("turn", {"message": {"role": "user", "content": "new"}})
+            store.archive_prefix(before_event_id=cut.event_id)
+
+            from harness.transcript import fork_transcript
+
+            dest = fork_transcript(src_path, new_session_id="forked")
+            forked = TranscriptStore(dest).events()
+            contents = [e.payload["message"]["content"] for e in forked if e.kind == "turn"]
+            self.assertEqual(contents, ["old", "new"])
+            self.assertTrue(all(e.session_id == "forked" for e in forked))
+
 
 if __name__ == "__main__":
     unittest.main()

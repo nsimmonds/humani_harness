@@ -14,6 +14,7 @@ from .memory_store import LayeredMemoryStore, Memory, MemoryStore, format_memory
 from .repo_grep import dispatch_repo_grep
 from .rules_loader import RulesLoader
 from .sandbox import CommandResult, CommandRunner
+from .test_runner import run_pytest
 from .summarize import summarize_assistant_turn
 from .model_tools import EDIT_TOOL_NAME, PLAN_TOOL_NAME, build_model_tools, plan_tool_spec, tool_menu
 from .subagent import spawn_subagent
@@ -29,6 +30,11 @@ from .transcript import (
 # the shape regardless of whether the body is actually truncated -- the point
 # is to make this failure mode impossible, not to catch it after the fact.
 _HEREDOC_RE = re.compile(r"<<-?\s*[\"']?\w+[\"']?|<<<")
+
+# Appended to every `run_command` result. The harness has native equivalents
+# for the common shell uses; nudging the model toward them keeps invocations
+# fast, approval-free (where the tool is read-only), and token-cheap.
+RUN_COMMAND_HINT = "\n[instead of calling run_command, consider native tools]"
 
 
 def _reject_heredoc(cmd: str) -> str | None:
@@ -304,6 +310,31 @@ class HarnessLoop:
             result.exit_code != 0,
         )
 
+    def _dispatch_run_tests(self, arguments: dict[str, Any]) -> tuple[str, bool]:
+        """Run the repo's pytest suite natively (no shell, no approval prompt)."""
+        raw_targets = arguments.get("targets")
+        targets: list[str] = []
+        if isinstance(raw_targets, list):
+            targets = [str(t) for t in raw_targets if isinstance(t, str) and t.strip()]
+        raw_extra = arguments.get("extra_args")
+        extra_args: list[str] = []
+        if isinstance(raw_extra, list):
+            extra_args = [str(a) for a in raw_extra if isinstance(a, str)]
+
+        result = run_pytest(self.repo_root, targets=targets or None, extra_args=extra_args or None)
+        status = "passed" if result.exit_code == 0 else "failed"
+        header = f"pytest {status} (exit_code={result.exit_code})"
+        if result.summary:
+            header += f" — {result.summary}"
+        if result.timed_out:
+            header += " [timed out]"
+        out = (
+            f"{header}\n"
+            f"stdout:\n{strip_ansi(result.stdout)}\n"
+            f"stderr:\n{strip_ansi(result.stderr)}"
+        )
+        return out, result.exit_code != 0
+
     def _is_git_add_path(self, value: str) -> bool:
         if not value or value.startswith(("-", ":")):
             return False
@@ -556,7 +587,11 @@ class HarnessLoop:
                 )
             if self.approve_command and not self.approve_command(cmd):
                 return f"Command rejected by user: {cmd}", True
-            return self._format_command_result(self.runner.run(cmd))
+            output, is_error = self._format_command_result(self.runner.run(cmd))
+            return output + RUN_COMMAND_HINT, is_error
+
+        if name == "run_tests":
+            return self._dispatch_run_tests(arguments)
 
         if name == "remember" and self.memory_store is not None:
             body = str(arguments.get("body") or "").strip()
@@ -698,12 +733,23 @@ class HarnessLoop:
                     m for m in messages if not is_memory_load_message(m)
                 ]
                 compacted = self.adapter.compact(for_compact)
-                self.transcript.append(
+                compaction_event = self.transcript.append(
                     "compaction",
                     {"messages": compacted},
                     provider=self.adapter.provider,
                     model=self.adapter.name,
                 )
+                # Archive everything before the checkpoint: those events no
+                # longer affect what the model sees (active_messages resets
+                # at the compaction event), so gzip them off the live file
+                # while keeping the full history readable via events().
+                try:
+                    self.transcript.archive_prefix(
+                        before_event_id=compaction_event.event_id,
+                    )
+                except Exception:
+                    # Archiving is best-effort; never let it break the loop.
+                    pass
                 # Post-compaction memory load: the compacted checkpoint
                 # dropped the previous memory_load message. Emit a fresh
                 # one so bodies are in recent context when the window

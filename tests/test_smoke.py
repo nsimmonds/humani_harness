@@ -250,6 +250,37 @@ class HeredocGuard(unittest.TestCase):
             self.assertTrue(tool_results[0].payload.get("is_error"))
             self.assertIn("heredoc", tool_results[0].payload["content"].lower())
 
+    def test_run_command_result_includes_native_tool_hint(self) -> None:
+        # Every successful run_command tells the model which native tools
+        # could replace it, so it can stop shelling out for common tasks.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "AGENTS.md").write_text("# rules\n", encoding="utf-8")
+            store = TranscriptStore(root / "s.jsonl", session_id="hint")
+            runner = CommandRunner(root)
+            with mock.patch.object(runner, "run") as run_mock:
+                from harness.sandbox import CommandResult
+
+                run_mock.return_value = CommandResult(
+                    command="echo hi", exit_code=0, stdout="hi\n", stderr=""
+                )
+                adapter = MockAdapter([
+                    TurnResult(tool_calls=[ToolCall("c1", "run_command", {"command": "echo hi"})]),
+                    TurnResult(text="ack"),
+                ])
+                loop = HarnessLoop(
+                    repo_root=root,
+                    adapter=adapter,
+                    transcript=store,
+                    rules_loader=RulesLoader(root),
+                    runner=runner,
+                )
+                loop.step("say hi")
+            tool_results = [e for e in store.events() if e.kind == "tool_result"]
+            self.assertEqual(len(tool_results), 1)
+            content = tool_results[0].payload["content"]
+            self.assertIn("instead of calling run_command, consider native tools", content)
+
 
 if __name__ == "__main__":
     unittest.main()

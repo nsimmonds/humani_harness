@@ -57,6 +57,30 @@ def _run_command_spec() -> dict[str, Any]:
         },
     }
 
+@model_tool(name="run_tests", brief="Model tool to run the pytest suite and report pass/fail results.")
+def _run_tests_spec() -> dict[str, Any]:
+    return {
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "targets": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Test files or node ids relative to the workspace root "
+                        "(e.g. 'tests/test_x.py' or 'tests/test_x.py::TestCase::test_y'). "
+                        "Omit to run the whole tests/ directory."
+                    ),
+                },
+                "extra_args": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Extra pytest flags passed through verbatim (e.g. '-k expr', '-x').",
+                },
+            },
+        },
+    }
+
 @model_tool(name="read_file", brief="Model tool to read a file or line range.")
 def _read_file_spec() -> dict[str, Any]:
     return {
@@ -252,7 +276,7 @@ def build_model_tools(
     *, recall_results: bool, memory_scopes: tuple[str, ...] | None,
 ) -> list[dict[str, Any]]:
     tools = [
-        _run_command_spec(), _read_file_spec(), _git_spec(),
+        _run_command_spec(), _run_tests_spec(), _read_file_spec(), _git_spec(),
         _ls_spec(), _find_spec(), _grep_spec(),
         _repo_grep_spec(), _grep_results_spec(),
     ]
