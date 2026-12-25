@@ -5,16 +5,17 @@
 ```Homo sum; humani nihil a me alienum puto```
 
 > I am human; I consider nothing human alien to me.
+  -- Terentius Publius Afer
 
-![Portrait of Terence](Portrait_of_Terence_from_Vaticana%2C_Vat._lat.jpg)
+<img src="Portrait_of_Terence_from_Vaticana%2C_Vat._lat.jpg" alt="Portrait of Terence" width="50%">
 
 # Philosophy
 
-Models are a commodity product, their outputs are largely fungible. Tooling that ties you to one model leaves you at the mercy of the provider, who can change behavior on a whim or alter your outputs, and who can unilaterally change the terms of your agreements on the fly. With Humani, the human is in the driver's seat. the harness is your mighty steed, and the model is a thing the harness *uses*. You can swap on the fly, Humani shouldn't even notice that it is using something else, although model provenance is logged. Humani works best if you use "you" consistently to refer to the harness itself if you use natural language prompts.
+Models are a commodity product, their outputs are largely fungible. Tooling that ties you to one model leaves you at the mercy of the provider, who can change behavior on a whim or alter your outputs, and who can unilaterally change the terms of your agreements on the fly. With Humani, the human is in the driver's seat. The harness is your mighty steed, and the model is a thing the harness *uses*. You can swap on the fly, Humani shouldn't even notice that it is using something else, although model provenance is logged. Humani works best if you use "you" consistently to refer to the harness itself if you use natural language prompts.
 
 # Humani Harness
 
-A model-agnostic coding harness written in Python. Humani is a human-in-the-loop harness; it can call subagents but the intent is for the user to drive. Other harnesses will likely work better for "vibecoding" or massive untouched agent swarms. Humani is opinoinated and it believes the best software is written in "centaur mode", which involves a human mind driving a powerful engine. I guess I mixed metaphors there, maybe it's more like Headmaster Transformer mode.
+A model-agnostic coding harness written in Python. Humani is a human-in-the-loop harness; it can call subagents but the intent is for the user to drive. Other harnesses will likely work better for "vibecoding" or massive untouched agent swarms. Humani is opinionated and it believes the best software is written in "centaur mode", which involves a human mind driving a powerful engine. I guess I mixed metaphors there, maybe it's more like Headmaster Transformer mode.
 
 ## Featured Features
 
@@ -25,6 +26,7 @@ A model-agnostic coding harness written in Python. Humani is a human-in-the-loop
 * No opaqueness, the model explains what it's doing out loud
 * A robust, hierachical memory system, with per-repo memories and user memories stored in lightweight DBs rather than flat files
 * Increased determinism by restricting model behavior and funneling actions through approved channels
+* Token efficiency; Humani offloads things models are bad at to deterministic tooling, usually achieving the same task with 30-90% fewer tokens
 
 ## Getting started
 
@@ -33,7 +35,7 @@ Humani ships with adapters for several API hosts.
 Anthropic
 OpenAI
 Gemini
-Vercal
+Vercel
 Local Ollama
 
 The existing pattern can be easily and quickly extended to other hosts.
@@ -42,7 +44,7 @@ Hosted backends need an API key and a vendor SDK; the local Ollama backend needs
 `ollama` daemon and no keys at all. You can mix and match: install
 several, pick one at launch with `--backend`, and switch mid-session
 with `/model <backend> [model]`. You can call for upgrades or downgrades on
-the fly, `!!` will tell the harness to call its high end model, `??` will
+the fly, `!!` will tell the harness to call its high-end model, `??` will
 downgrade to a smaller model.
 
 Out of the box, the defaults are opus-4-7 for high (not the most recent,
