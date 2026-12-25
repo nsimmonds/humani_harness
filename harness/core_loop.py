@@ -21,7 +21,7 @@ from .subagent import spawn_subagent
 from .tool_result_store import ToolResultStore
 from .ui import strip_ansi
 from .transcript import TranscriptStore, is_memory_load_message, without_message_metadata
-from .scratchpad import LINE_FRAMING, ScratchpadParser, parse_scratchpad
+from .scratchpad import LINE_FRAMING, OPEN, parse_scratchpad
 
 
 # `<<WORD`, `<< WORD`, `<<-WORD`, `<<'WORD'`, `<<"WORD"`, and the `<<<` (herestring)
@@ -44,7 +44,6 @@ class _ScratchpadStream:
     def __init__(self, forward: OnEvent | None) -> None:
         self.forward = forward
         self.prefix = ""
-        self.parser = ScratchpadParser()
         self.pending: list[dict[str, Any]] = []
         self.accepted = False
 
@@ -55,10 +54,9 @@ class _ScratchpadStream:
             return
         if event.get("kind") == "text":
             self.prefix += event.get("delta", "")
-            self.parser.feed(event.get("delta", ""))
-            if self.parser.opened:
+            if self.prefix.startswith(OPEN):
                 self.accepted = True
-            elif self.parser.state == "plain":
+            elif not OPEN.startswith(self.prefix):
                 raise _ScratchpadRejected
         if self.forward is not None:
             self.pending.append(event)
@@ -74,8 +72,8 @@ class _ScratchpadStream:
 
 _SCRATCHPAD_NUDGE = (
     "Your last reply was rejected and none of its tools ran. Start your retry "
-    "with <scratchpad> alone on the first nonblank line, a brief public note "
-    "or 'unneeded this turn' on the next line, and </scratchpad> on its own line."
+    "with the exact opening tag <scratchpad>. For scratchpad rendering, "
+    "put both delimiters on their own lines and use a brief public note or 'unneeded this turn'."
 )
 
 
@@ -822,8 +820,7 @@ class HarnessLoop:
             else:
                 self.last_input_tokens = result.input_tokens
 
-            frame = parse_scratchpad(result.text) if result is not None else None
-            if gate is not None and (frame is None or not frame.opened):
+            if gate is not None and (result is None or not result.text.startswith(OPEN)):
                 self.transcript.append(
                     "scratchpad_rejected",
                     {
@@ -888,7 +885,7 @@ class HarnessLoop:
                 pass
 
             if recovering or not result.tool_calls:
-                assert frame is not None
+                frame = parse_scratchpad(result.text)
                 if strip_ansi(frame.render(result.text)).strip():
                     return result.text
                 if recovering:
