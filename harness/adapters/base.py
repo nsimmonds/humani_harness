@@ -34,9 +34,10 @@ class TurnResult:
     text: str = ""
     reasoning: str | None = None
     tool_calls: list[ToolCall] = field(default_factory=list)
-    input_tokens: int = 0
+    input_tokens: int = 0  # Total input, including cache reads and creation.
     output_tokens: int = 0
-    cache_read_tokens: int = 0
+    cache_read_tokens: int = 0  # Breakdown of input_tokens, not additive.
+    cache_creation_tokens: int = 0  # Breakdown of input_tokens, not additive.
 
 
 class ModelAdapter(Protocol):

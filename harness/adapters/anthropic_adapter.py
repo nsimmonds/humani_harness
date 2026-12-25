@@ -251,11 +251,15 @@ class AnthropicAdapter:
             # `thinking` blocks are intentionally dropped: harness policy forbids
             # persisting opaque reasoning or feeding it back to the model.
         usage = getattr(message, "usage", None)
+        uncached = getattr(usage, "input_tokens", 0) or 0
+        cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
+        cache_creation = getattr(usage, "cache_creation_input_tokens", 0) or 0
         return TurnResult(
             text="".join(text_parts),
             reasoning=None,
             tool_calls=tool_calls,
-            input_tokens=getattr(usage, "input_tokens", 0) or 0,
+            input_tokens=uncached + cache_read + cache_creation,
             output_tokens=getattr(usage, "output_tokens", 0) or 0,
-            cache_read_tokens=getattr(usage, "cache_read_input_tokens", 0) or 0,
+            cache_read_tokens=cache_read,
+            cache_creation_tokens=cache_creation,
         )
