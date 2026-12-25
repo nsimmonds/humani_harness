@@ -27,6 +27,7 @@ _DEFAULT_HOST = "http://127.0.0.1:11434"
 
 
 class OllamaAdapter:
+    supports_images = True
     name: str
     provider: str = "ollama"
     context_limit: int
@@ -91,7 +92,10 @@ class OllamaAdapter:
         for msg in messages:
             role = msg.get("role")
             if role == "user":
-                wire.append({"role": "user", "content": str(msg.get("content", ""))})
+                entry = {"role": "user", "content": str(msg.get("content", ""))}
+                if image := msg.get("image"):
+                    entry["images"] = [image.base64_data]
+                wire.append(entry)
             elif role == "assistant":
                 out: dict[str, Any] = {
                     "role": "assistant",

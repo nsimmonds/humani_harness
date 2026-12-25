@@ -32,6 +32,7 @@ from . import reloader, slash_commands
 from . import approvals as approvals_mod
 from .adapters.claude_cli_oracle import ClaudeCLIOracle
 from .core_loop import HarnessLoop
+from .image_input import ImageAttachment, read_clipboard_image, read_image_file
 from .memory_store import LayeredMemoryStore, MemoryStore
 from .progress import make_progress
 from .repl_input import backend_name, enable_line_editing, make_multiline_reader, wrap_for_readline
@@ -290,6 +291,7 @@ class ReplState:
     )
     subagent_jobs: dict[str, Future[SubagentResult]] = field(default_factory=dict)
     prompt_count: int = 0
+    pending_image: ImageAttachment | None = None
 
 
 # Dispatcher return values. Strings (not enums) so a reloaded dispatcher stays
@@ -614,6 +616,27 @@ def _print_subagent_result(state: ReplState, result: SubagentResult) -> None:
         print(palette.info(f"Subagent transcript: {result.transcript_path}"))
 
 
+def handle_image(state: ReplState, arg: str) -> None:
+    if arg == "--clear":
+        state.pending_image = None
+        print(state.palette.info("Image attachment cleared."))
+        return
+    try:
+        if arg:
+            # Accept paths with spaces, including a path pasted with matching quotes.
+            if len(arg) >= 2 and arg[0] == arg[-1] and arg[0] in "\"'":
+                arg = arg[1:-1]
+            path = state.repo / Path(arg).expanduser()
+            image = read_image_file(path)
+        else:
+            image = read_clipboard_image()
+    except (OSError, ValueError) as exc:
+        print(state.palette.error(f"Could not attach image: {exc}"))
+        return
+    state.pending_image = image
+    print(state.palette.info("[image attached] Enter a prompt to send it, or /image --clear to remove it."))
+
+
 def handle_prompt(state: ReplState, line: str, *, premium: bool = False, downgrade: bool = False) -> None:
     palette = state.palette
     _show_periodic_tip(state)
@@ -627,7 +650,15 @@ def handle_prompt(state: ReplState, line: str, *, premium: bool = False, downgra
         with poller, _premium_swap(state, enabled=premium), _downgrade_swap(state, enabled=downgrade):
             state.poller = poller
             try:
-                reply = state.loop.step(prompt)
+                image = getattr(state, "pending_image", None)
+                if image is None:
+                    reply = state.loop.step(prompt)
+                else:
+                    adapter = state.loop.adapter
+                    if not getattr(adapter, "supports_images", False):
+                        raise ValueError(f"The {adapter.provider} backend does not accept images; attachment kept.")
+                    state.pending_image = None
+                    reply = state.loop.step(prompt, image=image)
             finally:
                 # Clear the handle before __exit__ tears the poller down, so
                 # any late approver call sees a None (and skips pausing).

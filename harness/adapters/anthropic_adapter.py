@@ -8,6 +8,7 @@ from .base import OnEvent, ToolCall, TurnResult
 
 
 class AnthropicAdapter:
+    supports_images = True
     name: str
     provider: str = "anthropic"
     context_limit: int
@@ -53,15 +54,27 @@ class AnthropicAdapter:
             role = msg.get("role")
             if role == "user":
                 text = str(msg.get("content", ""))
-                # Merge back-to-back user messages (e.g. a `!` shell result then a prompt).
+                image = msg.get("image")
+                # Merge back-to-back user messages (e.g. a shell result then a prompt).
                 if wire and wire[-1]["role"] == "user":
                     prev = wire[-1]["content"]
-                    if isinstance(prev, str):
+                    if isinstance(prev, str) and not image:
                         wire[-1]["content"] = f"{prev}\n\n{text}"
-                    else:
-                        prev.append({"type": "text", "text": text})
-                else:
+                        continue
+                    if isinstance(prev, str):
+                        wire[-1]["content"] = [{"type": "text", "text": prev}]
+                    blocks = wire[-1]["content"]
+                    blocks.append({"type": "text", "text": text})
+                elif not image:
                     wire.append({"role": "user", "content": text})
+                    continue
+                else:
+                    blocks = [{"type": "text", "text": text}]
+                    wire.append({"role": "user", "content": blocks})
+                if image:
+                    blocks.append({"type": "image", "source": {
+                        "type": "base64", "media_type": image.media_type, "data": image.base64_data,
+                    }})
             elif role == "assistant":
                 blocks: list[dict[str, Any]] = []
                 text = msg.get("content") or ""

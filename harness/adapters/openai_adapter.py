@@ -29,6 +29,7 @@ from .base import OnEvent, ToolCall, TurnResult
 
 
 class OpenAIAdapter:
+    supports_images = True
     name: str
     provider: str = "openai"
     context_limit: int
@@ -114,13 +115,10 @@ class OpenAIAdapter:
         for msg in messages:
             role = msg.get("role")
             if role == "user":
-                items.append(
-                    {
-                        "type": "message",
-                        "role": "user",
-                        "content": [{"type": "input_text", "text": str(msg.get("content", ""))}],
-                    }
-                )
+                content = [{"type": "input_text", "text": str(msg.get("content", ""))}]
+                if image := msg.get("image"):
+                    content.append({"type": "input_image", "image_url": image.data_url, "detail": "auto"})
+                items.append({"type": "message", "role": "user", "content": content})
             elif role == "assistant":
                 text = msg.get("content") or ""
                 tcs = msg.get("tool_calls") or []

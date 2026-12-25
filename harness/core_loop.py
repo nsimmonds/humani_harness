@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import os
 import re
+import uuid
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Callable
 
 from .adapters.base import ModelAdapter, OnEvent
 from .edit_ops import apply_substring_edit, resolve_in_repo
+from .image_input import ImageAttachment
 from .memory_store import LayeredMemoryStore, Memory, MemoryStore, format_memory_id
 from .repo_grep import dispatch_repo_grep
 from .rules_loader import RulesLoader
@@ -651,7 +653,9 @@ class HarnessLoop:
 
         return f"Unknown tool: {name}", True
 
-    def step(self, user_text: str, max_turns: int = 16) -> str:
+    def step(self, user_text: str, max_turns: int = 16, *, image: ImageAttachment | None = None) -> str:
+        if image is not None and not getattr(self.adapter, "supports_images", False):
+            raise ValueError(f"The {self.adapter.provider} backend does not accept image attachments.")
         if not self._startup_rules_checked:
             self._load_startup_rules()
             self._startup_rules_checked = True
@@ -664,10 +668,11 @@ class HarnessLoop:
             self._emit_memory_load("startup")
             self._startup_load_done = True
 
-        self.transcript.append(
-            "turn",
-            {"message": {"role": "user", "content": user_text}},
-        )
+        user_message: dict[str, Any] = {"role": "user", "content": user_text}
+        attachment_id = uuid.uuid4().hex if image is not None else None
+        if attachment_id:
+            user_message["image_attachment_id"] = attachment_id
+        self.transcript.append("turn", {"message": user_message})
 
         truncate_tr = self.tool_result_store is not None
         recovering = False
@@ -680,7 +685,9 @@ class HarnessLoop:
                 target_provider=self.adapter.provider,
                 truncate_tool_results=truncate_tr,
             )
-            if not recovering and self.adapter.should_compact(
+            # Compact before the first request, but keep the image-bearing
+            # prompt in context for the rest of this step's tool exchanges.
+            if not recovering and (attachment_id is None or turn_idx == 0) and self.adapter.should_compact(
                 without_message_metadata(messages), self.last_input_tokens,
             ):
                 # Strip any stale memory_load messages before compacting --
@@ -708,8 +715,13 @@ class HarnessLoop:
                 )
 
             tools = [] if recovering else self.model_tools()
+            request_messages = without_message_metadata(messages)
+            for message in request_messages:
+                marker = message.pop("image_attachment_id", None)
+                if image is not None and marker == attachment_id:
+                    message["image"] = image
             result = self.adapter.complete(
-                self._system_prompt(tools), without_message_metadata(messages), tools,
+                self._system_prompt(tools), request_messages, tools,
                 on_event=self.on_event,
             )
             self.last_input_tokens = result.input_tokens

@@ -18,6 +18,8 @@ def _is_503(exc: Exception) -> bool:
 class GeminiAdapter:
     """Google Gen AI SDK adapter defaulting to gemini-helium with 503 backoff and fallback."""
 
+    supports_images = True
+
     name: str
     provider: str = "gemini"
     context_limit: int
@@ -86,14 +88,16 @@ class GeminiAdapter:
         for msg in messages:
             role = msg.get("role")
             if role == "user":
-                part = {"text": str(msg.get("content", ""))}
-                # Merge back-to-back user text messages (e.g. a `!` shell result then a prompt).
+                user_parts: list[dict[str, Any]] = [{"text": str(msg.get("content", ""))}]
+                if image := msg.get("image"):
+                    user_parts.append({"inline_data": {"mime_type": image.media_type, "data": image.data}})
+                # Keep tool-response messages separate from ordinary user input.
                 if contents and contents[-1]["role"] == "user" and all(
-                    "text" in p for p in contents[-1]["parts"]
+                    "function_response" not in p for p in contents[-1]["parts"]
                 ):
-                    contents[-1]["parts"].append(part)
+                    contents[-1]["parts"].extend(user_parts)
                 else:
-                    contents.append({"role": "user", "parts": [part]})
+                    contents.append({"role": "user", "parts": user_parts})
             elif role == "assistant":
                 parts: list[dict[str, Any]] = []
                 text = msg.get("content") or ""

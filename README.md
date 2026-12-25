@@ -5,6 +5,7 @@
 ```Homo sum; humani nihil a me alienum puto```
 
 > I am human; I consider nothing human alien to me.
+
   -- Terentius Publius Afer
 
 <img src="Portrait_of_Terence_from_Vaticana%2C_Vat._lat.jpg" alt="Portrait of Terence" width="50%">
@@ -199,6 +200,7 @@ Paste multiline text directly into the interactive prompt. It stays in one edita
 - `!<command>` — run a shell command in the workspace root without going through the model. Output prints to the terminal with ANSI colors passed through (the model-facing copy has them stripped), is logged as a `shell` event, and is included in the model's context on your next prompt. The REPL also sets `FORCE_COLOR=1`, `CLICOLOR_FORCE=1`, and `PY_COLORS=1` for subprocesses so well-behaved CLIs still colorize when piped. Output is captured, so interactive programs (editors, pagers) won't work.
 
 Pass `--color` / `--no-color` to force the harness UI colors on or off; without either, it enables them on a TTY and respects `NO_COLOR`.
+- `/image` — attach the system clipboard image to the next model prompt. Works in any terminal on macOS, on Wayland with `wl-paste`, and on X11 with `xclip`. On other setups (including SSH without a forwarded clipboard), use `/image <path>` with a file on the machine running Humani. PNG, JPEG, and WebP files up to 10 MiB are accepted; the selected model must support vision. Each attachment replaces the previous one; use `/image --clear` to discard it before sending. Image bytes are sent to the selected model for that prompt and its tool-call follow-ups, but are not saved in history or replayed in later prompts.
 - `/reload` — hot-reload `harness.*` modules from disk and rebuild the loop while keeping the same session transcript
 - `/model <backend> [model_name]` — swap adapters mid-session
 - `/plan <prompt>` — enter planning mode and send a prompt. The model can only call a read-only subagent; your direct REPL commands are unchanged. Follow-up prompts stay in plan mode across `/reload`, model switches, and session resume. Use `/plan` to check the mode or `/plan off` to exit without executing the plan.

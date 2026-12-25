@@ -9,6 +9,7 @@ from .base import OnEvent, ToolCall, TurnResult
 
 
 class VercelAdapter:
+    supports_images = True
     provider = "vercel"
     context_limit = 128_000
     compact_at_ratio = 0.75
@@ -49,7 +50,12 @@ class VercelAdapter:
         for message in messages:
             role = message["role"]
             entry = {"role": role, "content": message.get("content", "")}
-            if role == "assistant" and message.get("tool_calls"):
+            if role == "user" and (image := message.get("image")):
+                entry["content"] = [
+                    {"type": "text", "text": entry["content"]},
+                    {"type": "image_url", "image_url": {"url": image.data_url}},
+                ]
+            elif role == "assistant" and message.get("tool_calls"):
                 entry["tool_calls"] = [
                     {
                         "type": "function",
