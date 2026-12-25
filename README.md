@@ -190,6 +190,10 @@ If the model ends a turn without a visible reply, Humani sends `status` once wit
 
 ## Interactive REPL commands
 
+Paste multiline text directly into the interactive prompt. It stays in one editable draft until you press Enter. To insert a line break while typing, press Esc then Enter. Multiline drafts go to the model as a single prompt, even if a line starts with `!` or `/`. Piped input stays line-based, and `///` still inserts a line break in model prompts.
+
+**Shift+Enter in iTerm2:** In Settings → Profiles → Keys → Key Mappings, add a mapping for Shift+Enter. Choose **Send Hex Code** and enter `0x1b 0x0d` (Esc, then Enter). Plain Enter still submits. This mapping applies to the whole iTerm2 profile.
+
 - `!<command>` — run a shell command in the workspace root without going through the model. Output prints to the terminal with ANSI colors passed through (the model-facing copy has them stripped), is logged as a `shell` event, and is included in the model's context on your next prompt. The REPL also sets `FORCE_COLOR=1`, `CLICOLOR_FORCE=1`, and `PY_COLORS=1` for subprocesses so well-behaved CLIs still colorize when piped. Output is captured, so interactive programs (editors, pagers) won't work.
 
 Pass `--color` / `--no-color` to force the harness UI colors on or off; without either, it enables them on a TTY and respects `NO_COLOR`.

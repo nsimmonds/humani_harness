@@ -34,7 +34,7 @@ from .adapters.claude_cli_oracle import ClaudeCLIOracle
 from .core_loop import HarnessLoop
 from .memory_store import LayeredMemoryStore, MemoryStore
 from .progress import make_progress
-from .repl_input import backend_name, enable_line_editing, wrap_for_readline
+from .repl_input import backend_name, enable_line_editing, make_multiline_reader, wrap_for_readline
 from .rules_loader import RulesLoader
 from .sandbox import CommandRunner
 from .subagent import SubagentResult, spawn_subagent
@@ -304,7 +304,11 @@ def dispatch_repl_command(state: ReplState, line: str) -> str:
     Slash commands use the same table as help. Handler names are resolved
     on the live module so rebinding and /reload take effect.
     """
-    if not line:
+    if not line.strip():
+        return _CONTINUE
+    if "\n" in line or "\r" in line:
+        # A multiline draft is one model prompt, never a REPL command.
+        sys.modules[__name__].handle_prompt(state, line)
         return _CONTINUE
     if line in ("exit", "quit"):
         return _BREAK
@@ -1502,41 +1506,46 @@ def run_repl(
     loop makes (routing, handler bodies, state construction, banner) is
     delegated to module-level callables looked up via `sys.modules[__name__]`
     each iteration, so a reload reshapes the REPL's behavior starting from
-    the next prompt. Only the `input()` call and the attribute lookup for the
-    dispatcher stay frozen between reloads.
+    the next prompt. The input editor is initialized at startup and stays
+    in place across reloads.
     """
     state = _build_repl_state(
         repo, session_path, backend, model,
         auto_approve=auto_approve, palette=palette, color_force=color_force,
     )
-    history_path = enable_line_editing()
+    editor = make_multiline_reader()
+    if editor is not None:
+        read_prompt, history_path = editor
+        editor_name = "prompt_toolkit"
+    else:
+        history_path = enable_line_editing()
+        editor_name = backend_name()
+
+        def read_prompt(prompt: str) -> str:
+            return input(wrap_for_readline(prompt))
+
     _print_repl_banner(state, backend, model)
     if history_path:
-        print(palette.info(f"line editing: {backend_name()} | history: {history_path}"))
+        print(palette.info(f"line editing: {editor_name} | history: {history_path}"))
     handle_help(state)
     print(palette.info(
         "During a model turn, Ctrl-B toggles the scratchpad spinner ↔ reveal. "
         "Other keystrokes typed during a turn are discarded."
     ))
-    print(palette.info(
-        "Multi-line prompts: type `///` wherever you want a hard line break."
-    ))
+    if editor is not None:
+        print(palette.info("Paste multiline text into the draft. Esc then Enter adds a line; Enter submits."))
+    else:
+        print(palette.info("Multi-line prompts: type `///` wherever you want a hard line break."))
 
     _self = sys.modules[__name__]
     while True:
         try:
-            # wrap_for_readline brackets or strips the ANSI color per the
-            # live line-editor backend. See its docstring for why libedit
-            # can't have both color-in-prompt and clean history recall.
-            #
-            # The blank-line spacer is printed separately (not embedded in
-            # the input() prompt) because libedit counts an embedded '\n'
-            # as a visible column, which throws its cursor math off by one
-            # and leaves a stale character glued to the prompt on up-arrow
-            # history recall.
+            # Keep the spacer separate so libedit can measure the prompt.
             print()
             prompt_label = "humani [PLAN]> " if getattr(state.loop, "plan_mode", False) else "humani> "
-            line = input(wrap_for_readline(state.palette.prompt(prompt_label))).strip()
+            line = read_prompt(state.palette.prompt(prompt_label))
+            if "\n" not in line and "\r" not in line:
+                line = line.strip()
         except (EOFError, KeyboardInterrupt):
             print("\nExiting.")
             break

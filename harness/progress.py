@@ -436,11 +436,14 @@ class TextProgress:
             self._scratch_buf.clear()
             self._scratch_buf_len = 0
             self._in_scratch = False
+        follows_reply = self._in_text
         self._close_inline_streams()
         stop = event.get("stop_reason") or ""
         tokens_in = event.get("input_tokens") or 0
         tokens_out = event.get("output_tokens") or 0
         if tokens_in or tokens_out or stop:
+            if follows_reply:
+                self._write("\n")
             summary = f"[turn end{(' · ' + stop) if stop else ''} · in={tokens_in} out={tokens_out}]\n"
             self._write(self._dim(summary))
 

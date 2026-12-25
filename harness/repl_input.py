@@ -2,7 +2,43 @@ from __future__ import annotations
 
 import atexit
 import os
+import sys
 from pathlib import Path
+from typing import Callable
+
+
+def make_multiline_reader() -> tuple[Callable[[str], str], Path] | None:
+    """Build a multiline editor for a terminal, leaving piped input alone."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()) or os.environ.get("TERM") == "dumb":
+        return None
+    try:
+        from prompt_toolkit import ANSI, PromptSession
+        from prompt_toolkit.history import FileHistory
+        from prompt_toolkit.key_binding import KeyBindings
+    except ImportError:
+        return None
+
+    # FileHistory uses a different format from Readline. Keep both intact.
+    legacy = Path(os.environ.get("HUMANI_HISTFILE", "~/.humani_harness_history")).expanduser()
+    history = legacy.with_name(legacy.name + ".multiline")
+    history.parent.mkdir(parents=True, exist_ok=True)
+
+    keys = KeyBindings()
+
+    @keys.add("enter")
+    def submit(event):
+        event.current_buffer.validate_and_handle()
+
+    @keys.add("escape", "enter")
+    def insert_line_break(event):
+        event.current_buffer.insert_text("\n")
+
+    session = PromptSession(multiline=True, key_bindings=keys, history=FileHistory(str(history)))
+
+    def read(prompt: str) -> str:
+        return session.prompt(ANSI(prompt))
+
+    return read, history
 
 
 def enable_line_editing(history_path: Path | None = None, max_history: int = 1000) -> Path | None:

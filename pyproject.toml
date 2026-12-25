@@ -7,11 +7,9 @@ name = "humani-harness"
 version = "0.0.1"
 description = "humani_harness: model-agnostic, single-engineer coding harness"
 requires-python = ">=3.11"
-# Runtime deps intentionally empty: the core loop uses only the stdlib.
-# Provider SDKs (anthropic, google-generativeai, openai, ollama) are optional
-# imports; install them yourself as you turn each backend on. The harness
-# prints a pip hint on import failure.
-dependencies = []
+# The interactive editor supports multiline prompts and bracketed paste.
+# Provider SDKs are optional; install them as you enable each backend.
+dependencies = ["prompt-toolkit>=3.0.52,<4"]
 
 [project.scripts]
 humani = "harness.app:_console_main"

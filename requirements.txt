@@ -1,6 +1,9 @@
 # Requires Python 3.11+. From the repo root: python -m pip install -r requirements.txt
 -e .
 
+# Interactive REPL editor.
+prompt-toolkit==3.0.52
+
 # Hosted backend SDKs (OpenAI also covers Vercel AI Gateway).
 anthropic==2.23.0
 google-genai==3.12.0
