@@ -301,17 +301,46 @@ class ScratchpadEnforcement(unittest.TestCase):
             self.assertEqual([call.args[0] for call in dispatch.call_args_list], ["read_file"])
             rejected = [e for e in store.events() if e.kind == "scratchpad_rejected"]
             self.assertEqual(len(rejected), 1)
-            self.assertEqual(rejected[0].payload["tool_calls"][0]["id"], "bad")
+            self.assertTrue(rejected[0].payload["aborted_early"])
+            self.assertEqual(rejected[0].payload["content"], "Rejected text")
             self.assertNotIn("Rejected text", repr(store.active_messages()))
             self.assertNotIn("Rejected text", repr(shown))
             self.assertIn("Done", repr(shown))
 
-    def test_empty_or_summary_only_replies_fail_after_one_retry(self) -> None:
+    def test_split_opening_tag_aborts_on_mismatch_and_resumes_live_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = TranscriptStore(root / "s.jsonl")
+            shown = []
+            adapter = MockAdapter([])
+            attempts = 0
+
+            def complete(_prompt, _messages, _tools, on_event):
+                nonlocal attempts
+                attempts += 1
+                on_event({"kind": "text", "delta": "<scratchpad"})
+                self.assertEqual(shown, [])
+                if attempts == 1:
+                    on_event({"kind": "text", "delta": "_summary>"})
+                    self.fail("The mismatched chunk should abort the stream")
+                on_event({"kind": "text", "delta": ">"})
+                self.assertEqual([event["delta"] for event in shown], ["<scratchpad", ">"])
+                on_event({"kind": "text", "delta": "</scratchpad>Done"})
+                self.assertEqual(shown[-1]["delta"], "</scratchpad>Done")
+                return TurnResult(text="<scratchpad></scratchpad>Done")
+
+            loop = HarnessLoop(root, adapter, store, RulesLoader(root), CommandRunner(root),
+                               require_scratchpad=True, on_event=shown.append)
+            with mock.patch.object(adapter, "complete", side_effect=complete):
+                self.assertEqual(loop.step("Go", max_turns=1), "<scratchpad></scratchpad>Done")
+            self.assertEqual(attempts, 2)
+
+    def test_incomplete_or_summary_only_openers_fail_after_one_retry(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             store = TranscriptStore(root / "s.jsonl")
             adapter = MockAdapter([
-                TurnResult(text="<scratchpad> \n </scratchpad>"),
+                TurnResult(text="<scratchpad"),
                 TurnResult(text="<scratchpad_summary>Not a marker</scratchpad_summary>"),
             ])
             loop = HarnessLoop(root, adapter, store, RulesLoader(root), CommandRunner(root),

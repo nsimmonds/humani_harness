@@ -7,6 +7,8 @@ from typing import Any, Callable, Protocol
 # Vendor-neutral progress event. Adapters emit these via `on_event` while
 # streaming so the UI can surface live feedback. They are NEVER persisted to
 # the transcript and NEVER fed back to the model on subsequent turns.
+# A callback may raise to stop consumption; adapters should let it propagate
+# and release any open stream.
 #
 # Known `kind` values:
 #   turn_start       {"model": str}

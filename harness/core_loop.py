@@ -37,19 +37,46 @@ _HEREDOC_RE = re.compile(r"<<-?\s*[\"']?\w+[\"']?|<<<")
 RUN_COMMAND_HINT = "\n[instead of calling run_command, consider native tools]"
 
 
-_SCRATCHPAD_PRESENCE_RE = re.compile(
-    r"<scratchpad>((?:(?!</?scratchpad(?:_summary)?>).)*)</scratchpad>", re.DOTALL,
-)
+_SCRATCHPAD_OPEN = "<scratchpad>"
 
 
-def _has_scratchpad(text: str) -> bool:
-    """Check for a complete block with non-whitespace content."""
-    return any(block.strip() for block in _SCRATCHPAD_PRESENCE_RE.findall(strip_ansi(text)))
+class _ScratchpadRejected(Exception):
+    """Stop consuming the adapter stream when its opening block is invalid."""
+
+
+class _ScratchpadStream:
+    def __init__(self, forward: OnEvent | None) -> None:
+        self.forward = forward
+        self.prefix = ""
+        self.pending: list[dict[str, Any]] = []
+        self.accepted = False
+
+    def __call__(self, event: dict[str, Any]) -> None:
+        if self.accepted:
+            if self.forward is not None:
+                self.forward(event)
+            return
+        if event.get("kind") == "text":
+            self.prefix += event.get("delta", "")
+            if self.prefix.startswith(_SCRATCHPAD_OPEN):
+                self.accepted = True
+            elif not _SCRATCHPAD_OPEN.startswith(self.prefix):
+                raise _ScratchpadRejected
+        if self.forward is not None:
+            self.pending.append(event)
+        if self.accepted:
+            self.flush()
+
+    def flush(self) -> None:
+        if self.forward is not None:
+            for event in self.pending:
+                self.forward(event)
+        self.pending.clear()
 
 
 _SCRATCHPAD_NUDGE = (
-    "Your last reply was rejected and none of its tools ran. Retry with a "
-    "non-empty <scratchpad> block. A brief public progress note is enough; "
+    "Your last reply was rejected and none of its tools ran. Start your retry "
+    "with <scratchpad> as the exact first characters. A brief public progress note is enough; "
     "use <scratchpad>unneeded this turn</scratchpad> if no note is needed."
 )
 
@@ -783,27 +810,33 @@ class HarnessLoop:
                 marker = message.pop("image_attachment_id", None)
                 if image is not None and marker == attachment_id:
                     message["image"] = image
-            # With enforcement on, hold progress events until we know the
-            # attempt is accepted. Streamed prose cannot be taken back.
             on_event = self.on_event
-            pending_events: list[dict[str, Any]] | None = (
-                [] if self.require_scratchpad and on_event is not None else None
-            )
-            result = self.adapter.complete(
-                self._system_prompt(tools), request_messages, tools,
-                on_event=pending_events.append if pending_events is not None else on_event,
-            )
-            self.last_input_tokens = result.input_tokens
+            gate = _ScratchpadStream(on_event) if self.require_scratchpad else None
+            try:
+                result = self.adapter.complete(
+                    self._system_prompt(tools), request_messages, tools,
+                    on_event=gate if gate is not None else on_event,
+                )
+            except _ScratchpadRejected:
+                if gate is None:
+                    raise
+                result = None
+            else:
+                self.last_input_tokens = result.input_tokens
 
-            if self.require_scratchpad and not _has_scratchpad(result.text):
+            if gate is not None and (result is None or not result.text.startswith(_SCRATCHPAD_OPEN)):
                 self.transcript.append(
                     "scratchpad_rejected",
-                    {"content": result.text, "tool_calls": [tc.__dict__ for tc in result.tool_calls]},
+                    {
+                        "content": gate.prefix if result is None else result.text,
+                        "tool_calls": [] if result is None else [tc.__dict__ for tc in result.tool_calls],
+                        "aborted_early": result is None,
+                    },
                     provider=self.adapter.provider,
                     model=self.adapter.name,
                 )
                 if retried_scratchpad:
-                    notice = "The model omitted a non-empty scratchpad after retrying. Its reply was rejected."
+                    notice = "The model did not start with <scratchpad> after retrying. Its reply was rejected."
                     if on_event is not None:
                         on_event({"kind": "text", "delta": notice})
                         on_event({"kind": "turn_end"})
@@ -818,9 +851,9 @@ class HarnessLoop:
                 )
                 continue
 
-            if pending_events is not None and on_event is not None:
-                for event in pending_events:
-                    on_event(event)
+            if gate is not None:
+                gate.flush()
+            assert result is not None
             turn_idx += 1
             assistant_event = self.transcript.append(
                 "turn",
