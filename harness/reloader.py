@@ -30,6 +30,7 @@ _PIP_PACKAGE = {
     "anthropic": "anthropic",
     "openai": "openai",
     "vercel": "openai",
+    "deepseek": "openai",
 }
 
 
@@ -62,6 +63,10 @@ def make_adapter(backend: str, model: str) -> Any:
             from harness.adapters.vercel_adapter import VercelAdapter
 
             return VercelAdapter(model=model)
+        if backend == "deepseek":
+            from harness.adapters.deepseek_adapter import DeepSeekAdapter
+
+            return DeepSeekAdapter(model=model)
         from harness.adapters.mock_adapter import MockAdapter
 
         return MockAdapter([], name=model)

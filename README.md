@@ -37,6 +37,7 @@ Anthropic
 OpenAI
 Gemini
 Vercel
+DeepSeek
 Local Ollama
 
 The existing pattern can be easily and quickly extended to other hosts.
@@ -126,7 +127,17 @@ pip install openai
 export VERCEL_AI_GATEWAY_API_KEY="..."
 humani --backend vercel                            # uses default model
 humani --backend vercel --model openai/gpt-4o-mini # override
+
+# DeepSeek (direct API; uses the OpenAI SDK)
+pip install openai
+export DEEPSEEK_API_KEY="..."
+humani --backend deepseek                           # deepseek-v4-flash
+humani --backend deepseek --model deepseek-v4-pro
 ```
+
+From an existing REPL with the key in its environment, use `/model deepseek`.
+The direct connector supports text and tool calls with thinking mode disabled;
+it does not accept image attachments.
 
 ### 4. Local open-weight models with Ollama
 

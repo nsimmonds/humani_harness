@@ -39,6 +39,9 @@ class VercelAdapter:
             return messages
         return [{"role": "user", "content": f"[Compacted {start} earlier messages.]"}, *messages[start:]]
 
+    def _configure_request(self, request: dict[str, Any]) -> None:
+        """Allow a compatible provider to set request-specific options."""
+
     def complete(
         self,
         system_prompt: str,
@@ -74,11 +77,12 @@ class VercelAdapter:
         request: dict[str, Any] = {"model": self.name, "messages": wire, "stream": False}
         if tools:
             request["tools"] = [{"type": "function", "function": tool} for tool in tools]
+        self._configure_request(request)
         if on_event:
             on_event({"kind": "turn_start", "model": self.name})
         response = self.client.chat.completions.create(**request)
         if not response.choices:
-            raise RuntimeError("Vercel AI Gateway returned no choices")
+            raise RuntimeError(f"{self.provider} returned no choices")
         choice = response.choices[0]
         message = choice.message
         result = TurnResult(

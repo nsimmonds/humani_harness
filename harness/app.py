@@ -477,8 +477,9 @@ def handle_model_switch(state: ReplState, line: str) -> None:
     if len(parts) < 2:
         print(palette.info(f"Current adapter: {state.backend}:{state.model}"))
         return
-    if parts[1] not in ("gemini", "anthropic", "openai", "vercel", "ollama", "mock"):
-        print(palette.error("Usage: /model <gemini|anthropic|openai|vercel|ollama|mock> [model_name]"))
+    backends = tuple(backend for backend in DEFAULT_MODELS if backend != "claude-cli")
+    if parts[1] not in backends:
+        print(palette.error(f"Usage: /model <{'|'.join(backends)}> [model_name]"))
         return
     # Build the adapter first; only commit state once the build succeeds.
     # Previously state.backend/model were set before the build, so a failed
