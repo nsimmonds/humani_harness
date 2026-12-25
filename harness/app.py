@@ -458,6 +458,7 @@ def handle_reload(state: ReplState) -> None:
             approve_memory_write=state.loop.approve_memory_write,
             memory_store=state.loop.memory_store,
             tool_result_store=state.loop.tool_result_store,
+            require_scratchpad=True,
             reload=False,
         )
         # `rebuild_loop` doesn't know about the progress formatter; reattach
@@ -1491,6 +1492,7 @@ def _build_repl_state(
         on_event=progress,
         memory_store=memory_store,
         tool_result_store=tool_result_store,
+        require_scratchpad=True,
     )
     state = ReplState(
         repo=repo,
@@ -1632,6 +1634,7 @@ def run_oneshot(
         on_event=progress,
         memory_store=_build_memory_store(repo),
         tool_result_store=ToolResultStore(default_tool_result_store_path(session_path)),
+        require_scratchpad=True,
     )
     print(loop.step(prompt))
 

@@ -61,14 +61,14 @@ class PlanMode(unittest.TestCase):
             self.addCleanup(state.loop.tool_result_store.close)
             target = root / "unexpected.txt"
             adapter = MockAdapter([
-                TurnResult(tool_calls=[
+                TurnResult(text="<scratchpad>unneeded this turn</scratchpad>", tool_calls=[
                     ToolCall("edit", "edit_file", {
                         "path": target.name, "old_string": "", "new_string": "unexpected",
                     }),
                     ToolCall("inspect", "subagent", {"prompt": "Inspect the workspace"}),
                 ]),
-                TurnResult(text="Proposed plan"),
-                TurnResult(text="Plan revised"),
+                TurnResult(text="<scratchpad>unneeded this turn</scratchpad>Proposed plan"),
+                TurnResult(text="<scratchpad>unneeded this turn</scratchpad>Plan revised"),
             ])
             state.loop.switch_adapter(adapter)
             with (

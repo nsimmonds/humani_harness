@@ -34,7 +34,7 @@ class MockAdapter:
         on_event: OnEvent | None = None,
     ) -> TurnResult:
         if not self._turns:
-            result = TurnResult(text="Done (mock exhausted).")
+            result = TurnResult(text="<scratchpad>unneeded this turn</scratchpad>Done (mock exhausted).")
         else:
             result = self._turns.pop(0)
         if on_event is not None:

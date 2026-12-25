@@ -37,6 +37,23 @@ _HEREDOC_RE = re.compile(r"<<-?\s*[\"']?\w+[\"']?|<<<")
 RUN_COMMAND_HINT = "\n[instead of calling run_command, consider native tools]"
 
 
+_SCRATCHPAD_PRESENCE_RE = re.compile(
+    r"<scratchpad>((?:(?!</?scratchpad(?:_summary)?>).)*)</scratchpad>", re.DOTALL,
+)
+
+
+def _has_scratchpad(text: str) -> bool:
+    """Check for a complete block with non-whitespace content."""
+    return any(block.strip() for block in _SCRATCHPAD_PRESENCE_RE.findall(strip_ansi(text)))
+
+
+_SCRATCHPAD_NUDGE = (
+    "Your last reply was rejected and none of its tools ran. Retry with a "
+    "non-empty <scratchpad> block. A brief public progress note is enough; "
+    "use <scratchpad>unneeded this turn</scratchpad> if no note is needed."
+)
+
+
 def _reject_heredoc(cmd: str) -> str | None:
     """Return a human-readable reason if `cmd` contains a heredoc/herestring,
     else None. Called before dispatching `run_command` tool calls."""
@@ -61,6 +78,7 @@ class HarnessLoop:
         on_event: OnEvent | None = None,
         memory_store: "MemoryStore | LayeredMemoryStore | None" = None,
         tool_result_store: ToolResultStore | None = None,
+        require_scratchpad: bool = False,
     ) -> None:
         self.repo_root = repo_root.resolve()
         self.adapter = adapter
@@ -81,6 +99,7 @@ class HarnessLoop:
         # When None, tool_result content is passed to the model verbatim
         # (legacy behavior; useful in tests and for comparison).
         self.tool_result_store = tool_result_store
+        self.require_scratchpad = require_scratchpad
         self.touched_paths: list[Path] = []
         self.last_input_tokens: int = 0
         # Marker: have we emitted a startup memory_load yet? `step()` checks
@@ -711,11 +730,9 @@ class HarnessLoop:
 
         truncate_tr = self.tool_result_store is not None
         recovering = False
-        # Reserve one extra request so a silent reply on the last allowed
-        # model turn still gets a chance to produce a visible status.
-        for turn_idx in range(max_turns + 1):
-            if turn_idx == max_turns and not recovering:
-                break
+        retried_scratchpad = False
+        turn_idx = 0
+        while turn_idx < max_turns or recovering:
             messages = self.transcript.active_messages(
                 target_provider=self.adapter.provider,
                 truncate_tool_results=truncate_tr,
@@ -766,12 +783,45 @@ class HarnessLoop:
                 marker = message.pop("image_attachment_id", None)
                 if image is not None and marker == attachment_id:
                     message["image"] = image
+            # With enforcement on, hold progress events until we know the
+            # attempt is accepted. Streamed prose cannot be taken back.
+            on_event = self.on_event
+            pending_events: list[dict[str, Any]] | None = (
+                [] if self.require_scratchpad and on_event is not None else None
+            )
             result = self.adapter.complete(
                 self._system_prompt(tools), request_messages, tools,
-                on_event=self.on_event,
+                on_event=pending_events.append if pending_events is not None else on_event,
             )
             self.last_input_tokens = result.input_tokens
 
+            if self.require_scratchpad and not _has_scratchpad(result.text):
+                self.transcript.append(
+                    "scratchpad_rejected",
+                    {"content": result.text, "tool_calls": [tc.__dict__ for tc in result.tool_calls]},
+                    provider=self.adapter.provider,
+                    model=self.adapter.name,
+                )
+                if retried_scratchpad:
+                    notice = "The model omitted a non-empty scratchpad after retrying. Its reply was rejected."
+                    if on_event is not None:
+                        on_event({"kind": "text", "delta": notice})
+                        on_event({"kind": "turn_end"})
+                    return notice
+                retried_scratchpad = True
+                self.transcript.append(
+                    "turn",
+                    {
+                        "scratchpad_recovery": True,
+                        "message": {"role": "user", "content": _SCRATCHPAD_NUDGE},
+                    },
+                )
+                continue
+
+            if pending_events is not None and on_event is not None:
+                for event in pending_events:
+                    on_event(event)
+            turn_idx += 1
             assistant_event = self.transcript.append(
                 "turn",
                 {

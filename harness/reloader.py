@@ -90,6 +90,7 @@ def rebuild_loop(
     approve_memory_write: Any = None,
     memory_store: Any = None,
     tool_result_store: Any = None,
+    require_scratchpad: bool = False,
     reload: bool = True,
 ) -> Any:
     """Re-instantiate HarnessLoop from current modules, preserving session & history.
@@ -119,4 +120,5 @@ def rebuild_loop(
         approve_memory_write=approve_memory_write,
         memory_store=memory_store,
         tool_result_store=tool_result_store,
+        require_scratchpad=require_scratchpad,
     )

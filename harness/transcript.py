@@ -15,7 +15,7 @@ EventKind = Literal[
     "turn", "tool_result", "edit", "compaction", "external_run",
     "truncated", "shell", "scratchpad_summary",
     "memory_load", "memory_write",
-    "subagent_spawn", "plan_mode",
+    "subagent_spawn", "plan_mode", "scratchpad_rejected",
 ]
 
 

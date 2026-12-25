@@ -282,5 +282,46 @@ class HeredocGuard(unittest.TestCase):
             self.assertIn("instead of calling run_command, consider native tools", content)
 
 
+class ScratchpadEnforcement(unittest.TestCase):
+    def test_rejected_reply_is_audit_only_and_retry_keeps_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = TranscriptStore(root / "s.jsonl")
+            shown = []
+            adapter = MockAdapter([
+                TurnResult(text="Rejected text", tool_calls=[ToolCall("bad", "run_command", {})]),
+                TurnResult(text="<scratchpad>unneeded this turn</scratchpad>",
+                           tool_calls=[ToolCall("good", "read_file", {})]),
+                TurnResult(text="<scratchpad>unneeded this turn</scratchpad>Done"),
+            ])
+            loop = HarnessLoop(root, adapter, store, RulesLoader(root), CommandRunner(root),
+                               require_scratchpad=True, on_event=shown.append)
+            with mock.patch.object(loop, "_dispatch_tool", return_value=("ok", False)) as dispatch:
+                self.assertTrue(loop.step("Go", max_turns=2).endswith("Done"))
+            self.assertEqual([call.args[0] for call in dispatch.call_args_list], ["read_file"])
+            rejected = [e for e in store.events() if e.kind == "scratchpad_rejected"]
+            self.assertEqual(len(rejected), 1)
+            self.assertEqual(rejected[0].payload["tool_calls"][0]["id"], "bad")
+            self.assertNotIn("Rejected text", repr(store.active_messages()))
+            self.assertNotIn("Rejected text", repr(shown))
+            self.assertIn("Done", repr(shown))
+
+    def test_empty_or_summary_only_replies_fail_after_one_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = TranscriptStore(root / "s.jsonl")
+            adapter = MockAdapter([
+                TurnResult(text="<scratchpad> \n </scratchpad>"),
+                TurnResult(text="<scratchpad_summary>Not a marker</scratchpad_summary>"),
+            ])
+            loop = HarnessLoop(root, adapter, store, RulesLoader(root), CommandRunner(root),
+                               require_scratchpad=True)
+            with mock.patch.object(adapter, "complete", wraps=adapter.complete) as complete:
+                self.assertIn("reply was rejected", loop.step("Go", max_turns=1))
+            self.assertEqual(complete.call_count, 2)
+            self.assertEqual(sum(e.kind == "scratchpad_rejected" for e in store.events()), 2)
+            self.assertEqual(sum(bool(e.payload.get("scratchpad_recovery")) for e in store.events()), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
