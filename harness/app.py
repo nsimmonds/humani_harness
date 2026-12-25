@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from . import reloader, slash_commands
+from . import edit_ops, reloader, slash_commands
 from . import approvals as approvals_mod
 from .adapters.claude_cli_oracle import ClaudeCLIOracle
 from .core_loop import HarnessLoop
@@ -438,6 +438,28 @@ def handle_session(state: ReplState) -> None:
         f"session_id={state.store.session_id} path={state.store.path} "
         f"events={len(state.store.events())}"
     ))
+
+
+def handle_undo(state: ReplState) -> None:
+    if state.loop.plan_mode:
+        print(state.palette.info("Exit plan mode before undoing file edits."))
+        return
+    try:
+        turn_id, files = edit_ops.plan_undo(state.store.events(), state.repo)
+        print(edit_ops.preview_undo(files, state.repo))
+        print(f"Undo this turn's edits to {len(files)} file(s)? [y/N] ", end="", flush=True)
+        if _read_approval_key() not in ("y", "Y"):
+            print("\nUndo cancelled.")
+            return
+        print()
+        edit_ops.apply_undo(files, state.repo)
+        state.store.append("undo", {
+            "turn_id": turn_id,
+            "paths": [str(file.path.relative_to(state.repo.resolve())) for file in files],
+        })
+        print(state.palette.ok(f"Undid edits to {len(files)} file(s)."))
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(state.palette.error(f"Undo: {exc}"))
 
 
 def handle_reload(state: ReplState) -> None:

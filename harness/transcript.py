@@ -16,7 +16,7 @@ EventKind = Literal[
     "turn", "tool_result", "edit", "compaction", "external_run",
     "truncated", "shell", "scratchpad_summary",
     "memory_load", "memory_write",
-    "subagent_spawn", "plan_mode", "scratchpad_rejected",
+    "subagent_spawn", "plan_mode", "scratchpad_rejected", "undo",
 ]
 
 
@@ -367,6 +367,12 @@ class TranscriptStore:
                 ))
             elif ev.kind == "shell":
                 messages.append({"role": "user", "content": render_shell_event(ev.payload)})
+            elif ev.kind == "undo":
+                paths = ", ".join(repr(path) for path in ev.payload["paths"])
+                messages.append({
+                    "role": "user",
+                    "content": f"[The user undid Humani's file edits to: {paths}]",
+                })
             elif ev.kind == "memory_load":
                 # Rendered as a user-role message so normal context aging
                 # applies. The system prompt carries only the hint menu;

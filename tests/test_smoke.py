@@ -14,6 +14,42 @@ from harness.transcript import TranscriptStore, fork_transcript
 
 
 class SmokeTest(unittest.TestCase):
+    def test_edit_followups_cover_success_and_failure_before_next_request(self) -> None:
+        from harness.edit_ops import plan_undo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            store = TranscriptStore(root / "s.jsonl")
+            adapter = MockAdapter([
+                TurnResult(tool_calls=[
+                    ToolCall("created", "edit_file", {
+                        "path": "new.txt", "old_string": "", "new_string": "hello",
+                    }),
+                    ToolCall("failed", "edit_file", {
+                        "path": "missing.txt", "old_string": "old", "new_string": "new",
+                    }),
+                    ToolCall("read", "read_file", {"path": "new.txt"}),
+                ]),
+                TurnResult(text="Created new.txt; the second edit failed."),
+            ])
+            loop = HarnessLoop(root, adapter, store, RulesLoader(root), CommandRunner(root))
+            with mock.patch.object(adapter, "complete", wraps=adapter.complete) as complete:
+                self.assertEqual(loop.step("Edit two files", max_turns=1),
+                                 "Created new.txt; the second edit failed.")
+
+            self.assertEqual(complete.call_count, 2)
+            _, messages, tools = complete.call_args.args
+            self.assertEqual(tools, [])
+            self.assertEqual([m["role"] for m in messages[-5:]],
+                             ["tool", "tool", "tool", "user", "user"])
+            self.assertEqual([m["is_error"] for m in messages[-5:-2]], [False, True, False])
+            self.assertEqual([m["content"] for m in messages[-2:]],
+                             ["Summarize what was just edited"] * 2)
+            turn_id, files = plan_undo(store.events(), root)
+            self.assertEqual(turn_id, store.events()[0].event_id)
+            self.assertEqual([file.path for file in files], [root / "new.txt"])
+
+
     def test_loop_edit_and_fork(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -283,6 +319,45 @@ class HeredocGuard(unittest.TestCase):
 
 
 class ScratchpadEnforcement(unittest.TestCase):
+    def test_tool_only_completion_dispatches_without_scratchpad_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "example.txt").write_text("example", encoding="utf-8")
+            store = TranscriptStore(root / "s.jsonl")
+            adapter = MockAdapter([
+                TurnResult(tool_calls=[ToolCall("read", "read_file", {"path": "example.txt"})]),
+                TurnResult(text="<scratchpad>\n</scratchpad>\nDone"),
+            ])
+            shown = []
+            loop = HarnessLoop(root, adapter, store, RulesLoader(root), CommandRunner(root),
+                               require_scratchpad=True, on_event=shown.append)
+
+            self.assertTrue(loop.step("Read the file", max_turns=2).endswith("Done"))
+            events = store.events()
+            self.assertFalse(any(e.kind == "scratchpad_rejected" for e in events))
+            results = [e.payload for e in events if e.kind == "tool_result"]
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0]["tool_call_id"], "read")
+            self.assertEqual(results[0]["content"], "example")
+            self.assertFalse(results[0]["is_error"])
+            self.assertTrue(any(e["kind"] == "tool_start" for e in shown))
+
+    def test_empty_completion_uses_silent_turn_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = TranscriptStore(root / "s.jsonl")
+            adapter = MockAdapter([TurnResult(), TurnResult()])
+            loop = HarnessLoop(root, adapter, store, RulesLoader(root), CommandRunner(root),
+                               require_scratchpad=True)
+
+            with mock.patch.object(adapter, "complete", wraps=adapter.complete) as complete:
+                self.assertEqual(loop.step("Go", max_turns=1), "The model ended without a visible reply.")
+            self.assertEqual(complete.call_count, 2)
+            self.assertEqual(complete.call_args.args[2], [])
+            events = store.events()
+            self.assertFalse(any(e.kind == "scratchpad_rejected" for e in events))
+            self.assertEqual(sum(bool(e.payload.get("status_recovery")) for e in events), 1)
+
     def test_rejected_reply_is_audit_only_and_retry_keeps_tools(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

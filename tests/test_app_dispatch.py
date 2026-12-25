@@ -27,6 +27,71 @@ def _state(tmp: Path) -> app_mod.ReplState:
     )
 
 
+class UndoEdits(unittest.TestCase):
+    def test_undo_rechecks_all_files_after_confirmation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.object(app_mod, "MEMORY_PATH", root / "memory.db"):
+                state = _state(root)
+            self.addCleanup(state.loop.tool_result_store.close)
+            self.addCleanup(state.loop.memory_store.user.close)
+            state.store.append("turn", {"message": {"role": "user", "content": "edit"}})
+            for path in ("a.txt", "b.txt"):
+                output, error = state.loop._dispatch_tool("edit_file", {
+                    "path": path, "old_string": "", "new_string": "created",
+                })
+                self.assertFalse(error, output)
+
+            def confirm():
+                (root / "a.txt").write_text("human edit", encoding="utf-8")
+                return "y"
+
+            out = io.StringIO()
+            with (mock.patch.object(app_mod, "_read_approval_key", side_effect=confirm),
+                  mock.patch("sys.stdout", out)):
+                app_mod.dispatch_repl_command(state, "/undo")
+            self.assertIn("changed after the preview", out.getvalue())
+            self.assertEqual((root / "a.txt").read_text(encoding="utf-8"), "human edit")
+            self.assertEqual((root / "b.txt").read_text(encoding="utf-8"), "created")
+            self.assertFalse(any(event.kind == "undo" for event in state.store.events()))
+
+    def test_undo_preserves_existing_work_and_removes_created_file(self) -> None:
+        from harness.edit_ops import plan_undo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.object(app_mod, "MEMORY_PATH", root / "memory.db"):
+                state = _state(root)
+            self.addCleanup(state.loop.tool_result_store.close)
+            self.addCleanup(state.loop.memory_store.user.close)
+            existing = root / "existing.txt"
+            original = b"user work\r\noriginal"
+            existing.write_bytes(original)
+            state.store.append("turn", {"message": {"role": "user", "content": "edit"}})
+            for path, old, new in (
+                ("existing.txt", "original", "first"),
+                ("new.txt", "", "created"),
+                ("existing.txt", "first", "second"),
+            ):
+                output, error = state.loop._dispatch_tool("edit_file", {
+                    "path": path, "old_string": old, "new_string": new,
+                })
+                self.assertFalse(error, output)
+
+            with mock.patch.object(app_mod, "_read_approval_key", return_value=None):
+                app_mod.dispatch_repl_command(state, "/undo")
+            self.assertTrue((root / "new.txt").exists())
+            self.assertTrue(existing.read_bytes().endswith(b"second"))
+
+            with mock.patch.object(app_mod, "_read_approval_key", return_value="y"):
+                app_mod.dispatch_repl_command(state, "/undo")
+            self.assertEqual(existing.read_bytes(), original)
+            self.assertFalse((root / "new.txt").exists())
+            self.assertIn("undid Humani", state.store.active_messages()[-1]["content"])
+            with self.assertRaisesRegex(ValueError, "already been undone"):
+                plan_undo(state.store.events(), root)
+
+
 class DispatchUsesLiveModuleLookup(unittest.TestCase):
     """The loop should call handlers via `sys.modules[__name__]`, so swapping
     a handler on the module after the dispatcher was imported takes effect

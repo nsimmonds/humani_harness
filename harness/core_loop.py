@@ -16,7 +16,7 @@ from .rules_loader import RulesLoader
 from .sandbox import CommandResult, CommandRunner
 from .test_runner import run_pytest
 from .summarize import summarize_assistant_turn
-from .model_tools import EDIT_TOOL_NAME, PLAN_TOOL_NAME, build_model_tools, plan_tool_spec, tool_menu
+from . import model_tools as tool_registry
 from .subagent import spawn_subagent
 from .tool_result_store import ToolResultStore
 from .ui import strip_ansi
@@ -72,8 +72,7 @@ class _ScratchpadStream:
 
 _SCRATCHPAD_NUDGE = (
     "Your last reply was rejected and none of its tools ran. Start your retry "
-    "with the exact opening tag <scratchpad>. For scratchpad rendering, "
-    "put both delimiters on their own lines and use a brief public note or 'unneeded this turn'."
+    "with the exact opening tag <scratchpad>."
 )
 
 
@@ -244,12 +243,7 @@ class HarnessLoop:
 
     def model_tools(self) -> list[dict[str, Any]]:
         """Return the model tools enabled for this session."""
-        if self.plan_mode:
-            return [plan_tool_spec()]
-        return build_model_tools(
-            recall_results=self.tool_result_store is not None,
-            memory_scopes=self._memory_write_scopes() if self.memory_store is not None else None,
-        )
+        return tool_registry.build_model_tools(self)
 
     def _system_prompt(self, tools: list[dict[str, Any]] | None = None) -> str:
         prompt_path = Path(__file__).resolve().parents[1] / "SYSTEM_PROMPT.md"
@@ -259,7 +253,7 @@ class HarnessLoop:
             prompt = "You are a model-agnostic local coding harness."
         if tools is None:
             tools = self.model_tools()
-        menu = tool_menu(tool["name"] for tool in tools)
+        menu = tool_registry.tool_menu(tool["name"] for tool in tools)
         plan_guidance = (
             "Plan mode is active. Investigate through the read-only subagent if needed. "
             "Ask about unresolved decisions and propose a plan and validation steps. "
@@ -545,190 +539,182 @@ class HarnessLoop:
         *,
         source_event_id: str | None = None,
     ) -> tuple[str, bool]:
-        if self.plan_mode:
-            if name != PLAN_TOOL_NAME:
+        tool = tool_registry.enabled_tools(self).get(name)
+        if tool is None:
+            if self.plan_mode:
                 return "Plan mode allows only the read-only subagent tool.", True
-            return self._plan_subagent(arguments)
+            return f"Unknown tool: {name}", True
+        return tool.handler(self, arguments, source_event_id)
 
-        if name == "git":
-            return self._dispatch_git(arguments)
-        if name in ("ls", "find"):
-            return self._list_workspace(name, arguments)
-        if name == "grep":
-            return self._grep_workspace(arguments)
-        if name in ("repo_grep", "grep_results"):
-            return dispatch_repo_grep(
-                name, arguments, root=self.repo_root,
-                session_path=self.transcript.path,
-                timeout=self.runner.timeout_seconds,
-            )
+    def _repo_search(self, name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
+        return dispatch_repo_grep(
+            name, arguments, root=self.repo_root, session_path=self.transcript.path,
+            timeout=self.runner.timeout_seconds,
+        )
 
-        if name == EDIT_TOOL_NAME:
-            outcome = apply_substring_edit(arguments, self.repo_root)
-            self.touched_paths.append(outcome.path)
-            self.transcript.append(
-                "edit",
-                {
-                    "path": str(outcome.path),
-                    "applied": outcome.applied,
-                    "match_mode": outcome.match_mode,
-                    "unified_diff": outcome.unified_diff,
-                    "error": outcome.error,
-                },
-                provider=self.adapter.provider,
-                model=self.adapter.name,
-            )
-            if outcome.applied:
-                return f"Applied ({outcome.match_mode}):\n{outcome.unified_diff}", False
-            return f"Edit failed ({outcome.match_mode}): {outcome.error}", True
+    def _edit_file(self, arguments: dict[str, Any]) -> tuple[str, bool]:
+        outcome = apply_substring_edit(arguments, self.repo_root)
+        self.touched_paths.append(outcome.path)
+        self.transcript.append(
+            "edit",
+            {
+                "path": str(outcome.path),
+                "applied": outcome.applied,
+                "match_mode": outcome.match_mode,
+                "unified_diff": outcome.unified_diff,
+                "error": outcome.error,
+                **({"before": outcome.before, "after_digest": outcome.after_digest}
+                   if outcome.applied else {}),
+            },
+            provider=self.adapter.provider,
+            model=self.adapter.name,
+        )
+        if outcome.applied:
+            return f"Applied ({outcome.match_mode}):\n{outcome.unified_diff}", False
+        return f"Edit failed ({outcome.match_mode}): {outcome.error}", True
 
-        if name == "read_file":
-            rel = Path(arguments["path"])
-            target = (self.repo_root / rel).resolve()
-            if target != self.repo_root and self.repo_root not in target.parents:
-                return f"Path escapes workspace root: {rel}", True
-            if not target.is_file():
-                return f"File not found: {rel}", True
-            self.touched_paths.append(target)
-            content = target.read_text(encoding="utf-8")
-            start = arguments.get("start_line")
-            end = arguments.get("end_line")
-            if start is not None or end is not None:
-                lines = content.splitlines(keepends=True)
-                total = len(lines)
-                # 1-indexed, inclusive; clamp into range so a nonsense argument
-                # returns an empty slice with a clear header instead of an error.
-                s = max(1, int(start) if start is not None else 1)
-                e = min(total, int(end) if end is not None else total)
-                sliced = "".join(lines[s - 1 : e]) if s <= e else ""
-                # The header is the whole point: it tells the model the range
-                # was honored and what it got back, so a 2KB-truncated preview
-                # downstream can't be mistaken for "the tool ignored my range."
-                header = f"[read_file {rel} lines {s}-{e} of {total}]\n"
-                return self._truncate_read(header + sliced, rel), False
-            return self._truncate_read(content, rel), False
+    def _read_file(self, arguments: dict[str, Any]) -> tuple[str, bool]:
+        rel = Path(arguments["path"])
+        target = (self.repo_root / rel).resolve()
+        if target != self.repo_root and self.repo_root not in target.parents:
+            return f"Path escapes workspace root: {rel}", True
+        if not target.is_file():
+            return f"File not found: {rel}", True
+        self.touched_paths.append(target)
+        content = target.read_text(encoding="utf-8")
+        start = arguments.get("start_line")
+        end = arguments.get("end_line")
+        if start is not None or end is not None:
+            lines = content.splitlines(keepends=True)
+            total = len(lines)
+            # 1-indexed, inclusive; clamp into range so a nonsense argument
+            # returns an empty slice with a clear header instead of an error.
+            s = max(1, int(start) if start is not None else 1)
+            e = min(total, int(end) if end is not None else total)
+            sliced = "".join(lines[s - 1 : e]) if s <= e else ""
+            # The header is the whole point: it tells the model the range
+            # was honored and what it got back, so a 2KB-truncated preview
+            # downstream can't be mistaken for "the tool ignored my range."
+            header = f"[read_file {rel} lines {s}-{e} of {total}]\n"
+            return self._truncate_read(header + sliced, rel), False
+        return self._truncate_read(content, rel), False
 
-        if name == "run_command":
-            cmd = arguments["command"]
-            # Heredocs in model-generated commands are a known footgun:
-            # if the model's tool-call argument gets truncated mid-stream
-            # (output-cap, serialization quirk, adapter bug), the here-doc
-            # body loses its closing sentinel and the shell either hangs
-            # waiting for EOF or runs a half-written payload. The resulting
-            # damage is silent -- the transcript keeps advancing while the
-            # workspace file is left in a mangled state. Refuse the shape
-            # entirely and steer the model toward edit_file.
-            heredoc_reason = _reject_heredoc(cmd)
-            if heredoc_reason is not None:
-                return (
-                    f"run_command refused: {heredoc_reason}. "
-                    "Use edit_file for file writes; heredocs in tool calls "
-                    "are unsafe because truncation can leave the shell "
-                    "waiting on an EOF that never arrives.",
-                    True,
-                )
-            if self.approve_command and not self.approve_command(cmd):
-                return f"Command rejected by user: {cmd}", True
-            output, is_error = self._format_command_result(self.runner.run(cmd))
-            return output + RUN_COMMAND_HINT, is_error
-
-        if name == "run_tests":
-            return self._dispatch_run_tests(arguments)
-
-        if name == "remember" and self.memory_store is not None:
-            body = str(arguments.get("body") or "").strip()
-            raw_hints = arguments.get("hints")
-            if raw_hints is None:
-                hints: list[str] = []
-            elif not isinstance(raw_hints, list):
-                # Some open-weight models emit a bare string like
-                # `"hints": "python"`. Iterating that would yield per-char
-                # hints silently -- be explicit about rejecting instead.
-                return (
-                    "remember: `hints` must be a list of strings "
-                    f"(got {type(raw_hints).__name__})",
-                    True,
-                )
-            else:
-                hints = [str(h) for h in raw_hints if isinstance(h, (str, int, float))]
-            if not body:
-                return "remember: body is required and must be non-empty", True
-            raw_scope = arguments.get("scope")
-            scopes = self._memory_write_scopes()
-            if raw_scope is not None and raw_scope not in scopes:
-                return (
-                    f"remember: scope {raw_scope!r} is unavailable; "
-                    f"available scopes: {', '.join(scopes)}",
-                    True,
-                )
-            if self.approve_memory_write and not self.approve_memory_write(body, hints):
-                return "remember: rejected by user", True
-            try:
-                write_kwargs: dict[str, Any] = dict(
-                    source_event_id=source_event_id,
-                    source_provider=self.adapter.provider,
-                    source_model=self.adapter.name,
-                )
-                if len(scopes) > 1 and raw_scope is not None:
-                    write_kwargs["scope"] = raw_scope
-                mem = self.memory_store.remember(body, hints, **write_kwargs)
-            except ValueError as exc:
-                return f"remember: {exc}", True
-            # Log the write for audit. source_event_id ties the memory back
-            # to the specific assistant turn that issued the tool call, so
-            # /reveal-style audit can connect a stored fact to the model's
-            # reasoning at the time.
-            self.transcript.append(
-                "memory_write",
-                {
-                    "memory_id": mem.id,
-                    "scope": mem.scope,
-                    "body": mem.body,
-                    "hints": list(mem.hints),
-                    "source_event_id": source_event_id,
-                },
-                provider=self.adapter.provider,
-                model=self.adapter.name,
-            )
+    def _run_command(self, arguments: dict[str, Any]) -> tuple[str, bool]:
+        cmd = arguments["command"]
+        # Heredocs in model-generated commands are a known footgun:
+        # if the model's tool-call argument gets truncated mid-stream
+        # (output-cap, serialization quirk, adapter bug), the here-doc
+        # body loses its closing sentinel and the shell either hangs
+        # waiting for EOF or runs a half-written payload. The resulting
+        # damage is silent -- the transcript keeps advancing while the
+        # workspace file is left in a mangled state. Refuse the shape
+        # entirely and steer the model toward edit_file.
+        heredoc_reason = _reject_heredoc(cmd)
+        if heredoc_reason is not None:
             return (
-                f"Saved memory {format_memory_id(mem)} "
-                f"with hints {list(mem.hints)}.",
-                False,
+                f"run_command refused: {heredoc_reason}. "
+                "Use edit_file for file writes; heredocs in tool calls "
+                "are unsafe because truncation can leave the shell "
+                "waiting on an EOF that never arrives.",
+                True,
             )
+        if self.approve_command and not self.approve_command(cmd):
+            return f"Command rejected by user: {cmd}", True
+        output, is_error = self._format_command_result(self.runner.run(cmd))
+        return output + RUN_COMMAND_HINT, is_error
 
-        if name == "recall" and self.memory_store is not None:
-            raw_hints = arguments.get("hints")
-            if raw_hints is None:
-                hints = []
-            elif not isinstance(raw_hints, list):
-                return (
-                    "recall: `hints` must be a list of strings "
-                    f"(got {type(raw_hints).__name__})",
-                    True,
-                )
-            else:
-                hints = [str(h) for h in raw_hints if isinstance(h, (str, int, float))]
-            if not hints:
-                return "recall: hints list is required and must be non-empty", True
-            mems = self.memory_store.recall(hints)
-            if not mems:
-                return f"No memories match hints {hints}.", False
-            lines = [f"Recalled {len(mems)} memor{'y' if len(mems)==1 else 'ies'}:"]
-            for m in mems:
-                hint_str = f" [{', '.join(m.hints)}]" if m.hints else ""
-                lines.append(f"{format_memory_id(m)}{hint_str} {m.body}")
-            return "\n".join(lines), False
+    def _remember(self, arguments: dict[str, Any], source_event_id: str | None) -> tuple[str, bool]:
+        body = str(arguments.get("body") or "").strip()
+        raw_hints = arguments.get("hints")
+        if raw_hints is None:
+            hints: list[str] = []
+        elif not isinstance(raw_hints, list):
+            # Some open-weight models emit a bare string like
+            # `"hints": "python"`. Iterating that would yield per-char
+            # hints silently -- be explicit about rejecting instead.
+            return (
+                "remember: `hints` must be a list of strings "
+                f"(got {type(raw_hints).__name__})",
+                True,
+            )
+        else:
+            hints = [str(h) for h in raw_hints if isinstance(h, (str, int, float))]
+        if not body:
+            return "remember: body is required and must be non-empty", True
+        raw_scope = arguments.get("scope")
+        scopes = self._memory_write_scopes()
+        if raw_scope is not None and raw_scope not in scopes:
+            return (
+                f"remember: scope {raw_scope!r} is unavailable; "
+                f"available scopes: {', '.join(scopes)}",
+                True,
+            )
+        if self.approve_memory_write and not self.approve_memory_write(body, hints):
+            return "remember: rejected by user", True
+        try:
+            write_kwargs: dict[str, Any] = dict(
+                source_event_id=source_event_id,
+                source_provider=self.adapter.provider,
+                source_model=self.adapter.name,
+            )
+            if len(scopes) > 1 and raw_scope is not None:
+                write_kwargs["scope"] = raw_scope
+            mem = self.memory_store.remember(body, hints, **write_kwargs)
+        except ValueError as exc:
+            return f"remember: {exc}", True
+        # Log the write for audit. source_event_id ties the memory back
+        # to the specific assistant turn that issued the tool call, so
+        # /reveal-style audit can connect a stored fact to the model's
+        # reasoning at the time.
+        self.transcript.append(
+            "memory_write",
+            {
+                "memory_id": mem.id,
+                "scope": mem.scope,
+                "body": mem.body,
+                "hints": list(mem.hints),
+                "source_event_id": source_event_id,
+            },
+            provider=self.adapter.provider,
+            model=self.adapter.name,
+        )
+        return (
+            f"Saved memory {format_memory_id(mem)} "
+            f"with hints {list(mem.hints)}.",
+            False,
+        )
 
-        if name == "recall_tool_result" and self.tool_result_store is not None:
-            tool_id = str(arguments.get("tool_id") or "").strip()
-            if not tool_id:
-                return "recall_tool_result: tool_id is required", True
-            content = self.tool_result_store.get(tool_id)
-            if content is None:
-                return f"recall_tool_result: no stored result for {tool_id}", True
-            return content, False
+    def _recall(self, arguments: dict[str, Any]) -> tuple[str, bool]:
+        raw_hints = arguments.get("hints")
+        if raw_hints is None:
+            hints = []
+        elif not isinstance(raw_hints, list):
+            return (
+                "recall: `hints` must be a list of strings "
+                f"(got {type(raw_hints).__name__})",
+                True,
+            )
+        else:
+            hints = [str(h) for h in raw_hints if isinstance(h, (str, int, float))]
+        if not hints:
+            return "recall: hints list is required and must be non-empty", True
+        mems = self.memory_store.recall(hints)
+        if not mems:
+            return f"No memories match hints {hints}.", False
+        lines = [f"Recalled {len(mems)} memor{'y' if len(mems)==1 else 'ies'}:"]
+        for m in mems:
+            hint_str = f" [{', '.join(m.hints)}]" if m.hints else ""
+            lines.append(f"{format_memory_id(m)}{hint_str} {m.body}")
+        return "\n".join(lines), False
 
-        return f"Unknown tool: {name}", True
+    def _recall_tool_result(self, arguments: dict[str, Any]) -> tuple[str, bool]:
+        tool_id = str(arguments.get("tool_id") or "").strip()
+        if not tool_id:
+            return "recall_tool_result: tool_id is required", True
+        content = self.tool_result_store.get(tool_id)
+        if content is None:
+            return f"recall_tool_result: no stored result for {tool_id}", True
+        return content, False
 
     def step(self, user_text: str, max_turns: int = 16, *, image: ImageAttachment | None = None) -> str:
         if image is not None and not getattr(self.adapter, "supports_images", False):
@@ -820,7 +806,11 @@ class HarnessLoop:
             else:
                 self.last_input_tokens = result.input_tokens
 
-            if gate is not None and (result is None or not result.text.startswith(OPEN)):
+            # Structured tool-only completions need no text opener. Empty
+            # completions without tools still go through silent-turn recovery.
+            if gate is not None and (
+                result is None or (result.text and not result.text.startswith(OPEN))
+            ):
                 self.transcript.append(
                     "scratchpad_rejected",
                     {
@@ -927,6 +917,22 @@ class HarnessLoop:
                     )
                     is_error = True
                 self._append_tool_result(tc.id, tc.name, output, is_error)
+
+            # Keep all results adjacent to their tool calls on the wire.
+            # Prompt once per edit call, regardless of its result.
+            for tc in result.tool_calls:
+                if tc.name == tool_registry.EDIT_TOOL_NAME:
+                    self.transcript.append(
+                        "turn",
+                        {
+                            "edit_followup": True,
+                            "message": {"role": "user", "content": "Summarize what was just edited"},
+                        },
+                    )
+                    if turn_idx >= max_turns:
+                        # Deliver the prompt even on the last tool turn, but
+                        # don't extend the tool budget.
+                        recovering = True
 
         self.transcript.append(
             "truncated",

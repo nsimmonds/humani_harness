@@ -3,30 +3,49 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from functools import wraps
-from typing import Any, Callable, ParamSpec
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Callable, Literal
 
-P = ParamSpec("P")
+if TYPE_CHECKING:
+    from .core_loop import HarnessLoop
 
 
-# name -> brief. Last decoration wins, which matters under /reload: the
-# reimported module's decorator runs again and overwrites the stale entry
-# with the fresh brief.
-_REGISTRY: dict[str, str] = {}
+Handler = Callable[["HarnessLoop", dict[str, Any], str | None], tuple[str, bool]]
+Availability = Literal["normal", "memory", "results", "plan"]
+
+
+@dataclass(frozen=True)
+class ToolRegistration:
+    brief: str
+    schema: Callable[[HarnessLoop], dict[str, Any]]
+    handler: Handler
+    availability: Availability
+
+
+_REGISTRY: dict[str, ToolRegistration] = {}
+
+
+def loop_method(name: str) -> Handler:
+    """Resolve the method on the live loop, including after /reload."""
+    def invoke(loop: HarnessLoop, arguments: dict[str, Any], _source: str | None) -> tuple[str, bool]:
+        return getattr(loop, name)(arguments)
+
+    return invoke
 
 
 def model_tool(
-    *, name: str, brief: str
-) -> Callable[[Callable[P, dict[str, Any]]], Callable[P, dict[str, Any]]]:
-    """Register a tool and supply its schema name and description."""
+    *, name: str, brief: str, handler: Handler, availability: Availability = "normal",
+    schema_args: Callable[[HarnessLoop], tuple[Any, ...]] | None = None,
+):
+    """Register a schema, dispatch handler, and availability together."""
+    def decorate(factory: Callable[..., dict[str, Any]]):
+        def spec(*args: Any) -> dict[str, Any]:
+            return {**factory(*args), "name": name, "description": brief}
 
-    def decorate(factory: Callable[P, dict[str, Any]]) -> Callable[P, dict[str, Any]]:
-        _REGISTRY[name] = brief
+        def schema_for_loop(loop: HarnessLoop) -> dict[str, Any]:
+            return spec(*(schema_args(loop) if schema_args is not None else ()))
 
-        @wraps(factory)
-        def spec(*args: P.args, **kwargs: P.kwargs) -> dict[str, Any]:
-            return {**factory(*args, **kwargs), "name": name, "description": brief}
-
+        _REGISTRY[name] = ToolRegistration(brief, schema_for_loop, handler, availability)
         return spec
 
     return decorate
@@ -38,16 +57,16 @@ def tool_menu(enabled_names: Iterable[str]) -> str:
     if not names:
         return ""
     lines = ["Available tools:"]
-    lines.extend(f"- {name}: {_REGISTRY[name]}" for name in names)
+    lines.extend(f"- {name}: {_REGISTRY[name].brief}" for name in names)
     return "\n".join(lines)
 
 
 def registered_tools() -> dict[str, str]:
-    """Return a copy of the registry, for tests and debugging."""
-    return dict(_REGISTRY)
+    """Return tool briefs for compatibility and debugging."""
+    return {name: tool.brief for name, tool in _REGISTRY.items()}
 
 
-@model_tool(name="run_command", brief="Model tool to run a shell command in the workspace.")
+@model_tool(name="run_command", brief="Model tool to run a shell command in the workspace.", handler=loop_method("_run_command"))
 def _run_command_spec() -> dict[str, Any]:
     return {
         "parameters": {
@@ -57,7 +76,7 @@ def _run_command_spec() -> dict[str, Any]:
         },
     }
 
-@model_tool(name="run_tests", brief="Model tool to run the pytest suite and report pass/fail results.")
+@model_tool(name="run_tests", brief="Model tool to run the pytest suite and report pass/fail results.", handler=loop_method("_dispatch_run_tests"))
 def _run_tests_spec() -> dict[str, Any]:
     return {
         "parameters": {
@@ -81,7 +100,7 @@ def _run_tests_spec() -> dict[str, Any]:
         },
     }
 
-@model_tool(name="read_file", brief="Model tool to read a file or line range.")
+@model_tool(name="read_file", brief="Model tool to read a file or line range.", handler=loop_method("_read_file"))
 def _read_file_spec() -> dict[str, Any]:
     return {
         "parameters": {
@@ -95,7 +114,7 @@ def _read_file_spec() -> dict[str, Any]:
         },
     }
 
-@model_tool(name="recall_tool_result", brief="Model tool to retrieve a truncated tool result.")
+@model_tool(name="recall_tool_result", brief="Model tool to retrieve a truncated tool result.", handler=loop_method("_recall_tool_result"), availability="results")
 def _recall_tool_result_spec() -> dict[str, Any]:
     return {
         "parameters": {
@@ -107,7 +126,13 @@ def _recall_tool_result_spec() -> dict[str, Any]:
         },
     }
 
-@model_tool(name="remember", brief="Model tool to save a fact across sessions with user approval.")
+@model_tool(
+    name="remember",
+    brief="Model tool to save a fact across sessions with user approval.",
+    handler=lambda loop, args, source: loop._remember(args, source),
+    availability="memory",
+    schema_args=lambda loop: (loop._memory_write_scopes(),),
+)
 def _remember_spec(scopes: tuple[str, ...]) -> dict[str, Any]:
     properties: dict[str, Any] = {
         "body": {"type": "string", "description": "Full text of the fact to save."},
@@ -131,7 +156,7 @@ def _remember_spec(scopes: tuple[str, ...]) -> dict[str, Any]:
         },
     }
 
-@model_tool(name="recall", brief="Model tool to find saved facts by hint.")
+@model_tool(name="recall", brief="Model tool to find saved facts by hint.", handler=loop_method("_recall"), availability="memory")
 def _recall_spec() -> dict[str, Any]:
     return {
         "parameters": {
@@ -141,7 +166,7 @@ def _recall_spec() -> dict[str, Any]:
         },
     }
 
-@model_tool(name="git", brief="Model tool to inspect changes, stage paths, commit, or push.")
+@model_tool(name="git", brief="Model tool to inspect changes, stage paths, commit, or push.", handler=loop_method("_dispatch_git"))
 def _git_spec() -> dict[str, Any]:
     return {
         "parameters": {
@@ -164,7 +189,7 @@ def _git_spec() -> dict[str, Any]:
         },
     }
 
-@model_tool(name="ls", brief="Model tool to list entries in a workspace directory.")
+@model_tool(name="ls", brief="Model tool to list entries in a workspace directory.", handler=lambda loop, args, _: loop._list_workspace("ls", args))
 def _ls_spec() -> dict[str, Any]:
     return {
         "parameters": {
@@ -176,7 +201,7 @@ def _ls_spec() -> dict[str, Any]:
         },
     }
 
-@model_tool(name="find", brief="Model tool to find workspace paths by name pattern.")
+@model_tool(name="find", brief="Model tool to find workspace paths by name pattern.", handler=lambda loop, args, _: loop._list_workspace("find", args))
 def _find_spec() -> dict[str, Any]:
     return {
         "parameters": {
@@ -189,7 +214,7 @@ def _find_spec() -> dict[str, Any]:
         },
     }
 
-@model_tool(name="grep", brief="Model tool to search workspace text for a literal string.")
+@model_tool(name="grep", brief="Model tool to search workspace text for a literal string.", handler=loop_method("_grep_workspace"))
 def _grep_spec() -> dict[str, Any]:
     return {
         "parameters": {
@@ -203,7 +228,7 @@ def _grep_spec() -> dict[str, Any]:
         },
     }
 
-@model_tool(name="repo_grep", brief="Model tool to search workspace text for a literal string; store matches and return a search ID and file counts. Narrow the search if complete is false.")
+@model_tool(name="repo_grep", brief="Model tool to search workspace text for a literal string; store matches and return a search ID and file counts. Narrow the search if complete is false.", handler=lambda loop, args, _: loop._repo_search("repo_grep", args))
 def _repo_grep_spec() -> dict[str, Any]:
     return {
         "parameters": {
@@ -217,7 +242,7 @@ def _repo_grep_spec() -> dict[str, Any]:
         },
     }
 
-@model_tool(name="grep_results", brief="Model tool to retrieve a bounded page from repo_grep by search ID; use match line numbers for targeted read_file calls.")
+@model_tool(name="grep_results", brief="Model tool to retrieve a bounded page from repo_grep by search ID; use match line numbers for targeted read_file calls.", handler=lambda loop, args, _: loop._repo_search("grep_results", args))
 def _grep_results_spec() -> dict[str, Any]:
     return {
         "parameters": {
@@ -239,6 +264,7 @@ EDIT_TOOL_NAME = "edit_file"
 
 @model_tool(
     name=EDIT_TOOL_NAME,
+    handler=loop_method("_edit_file"),
     brief="Model tool to create a workspace file or replace text in one.",
 )
 def edit_tool_spec() -> dict[str, Any]:
@@ -260,7 +286,7 @@ def edit_tool_spec() -> dict[str, Any]:
 PLAN_TOOL_NAME = "subagent"
 
 
-@model_tool(name=PLAN_TOOL_NAME, brief="Model tool to ask a read-only subagent to investigate the workspace.")
+@model_tool(name=PLAN_TOOL_NAME, brief="Model tool to ask a read-only subagent to investigate the workspace.", handler=loop_method("_plan_subagent"), availability="plan")
 def plan_tool_spec() -> dict[str, Any]:
     return {
         "parameters": {
@@ -272,17 +298,16 @@ def plan_tool_spec() -> dict[str, Any]:
     }
 
 
-def build_model_tools(
-    *, recall_results: bool, memory_scopes: tuple[str, ...] | None,
-) -> list[dict[str, Any]]:
-    tools = [
-        _run_command_spec(), _run_tests_spec(), _read_file_spec(), _git_spec(),
-        _ls_spec(), _find_spec(), _grep_spec(),
-        _repo_grep_spec(), _grep_results_spec(),
-    ]
-    if recall_results:
-        tools.append(_recall_tool_result_spec())
-    if memory_scopes is not None:
-        tools.extend([_remember_spec(memory_scopes), _recall_spec()])
-    tools.append(edit_tool_spec())
-    return tools
+def enabled_tools(loop: HarnessLoop) -> dict[str, ToolRegistration]:
+    """Select the same registrations for advertisement and dispatch."""
+    allowed: set[Availability] = {"plan"} if loop.plan_mode else {"normal"}
+    if not loop.plan_mode:
+        if loop.memory_store is not None:
+            allowed.add("memory")
+        if loop.tool_result_store is not None:
+            allowed.add("results")
+    return {name: tool for name, tool in _REGISTRY.items() if tool.availability in allowed}
+
+
+def build_model_tools(loop: HarnessLoop) -> list[dict[str, Any]]:
+    return [tool.schema(loop) for tool in enabled_tools(loop).values()]

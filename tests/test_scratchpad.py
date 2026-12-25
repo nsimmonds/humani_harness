@@ -87,6 +87,13 @@ def test_reload_preserves_framed_history_and_refreshes_progress(tmp_path, monkey
         assert state.progress is state.loop.on_event
         assert state.progress is not old_progress
         assert state.progress.reveal_scratch
+
+        (tmp_path / "example.txt").write_text("registry works", encoding="utf-8")
+        assert "read_file" in {tool["name"] for tool in state.loop.model_tools()}
+        assert state.loop._dispatch_tool("read_file", {"path": "example.txt"}) == ("registry works", False)
+        state.loop.set_plan_mode(True)
+        assert [tool["name"] for tool in state.loop.model_tools()] == ["subagent"]
+        assert state.loop._dispatch_tool("read_file", {"path": "example.txt"})[1]
     finally:
         state.loop.tool_result_store.close()
         state.loop.memory_store.user.close()

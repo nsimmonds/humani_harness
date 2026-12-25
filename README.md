@@ -12,11 +12,15 @@
 
 # Philosophy
 
-Models are a commodity product, their outputs are largely fungible. Tooling that ties you to one model leaves you at the mercy of the provider, who can change behavior on a whim or alter your outputs, and who can unilaterally change the terms of your agreements on the fly. With Humani, the human is in the driver's seat. The harness is your mighty steed, and the model is a thing the harness *uses*. You can swap on the fly, Humani shouldn't even notice that it is using something else, although model provenance is logged. Humani works best if you use "you" consistently to refer to the harness itself if you use natural language prompts.
+Models are a commodity product, their outputs are largely fungible. Tooling that ties you to one model leaves you at the mercy of the provider, who can change behavior on a whim or alter your outputs, and who can unilaterally change the terms of your agreements on the fly.
+
+Harnesses are software, they are a programming aid, they are not merely a portal for inference tokens. When a model is bad at something, the harness shouldn't throw more tokens until it gets it done, it should provide another way to do it. Inference is one element of a good coding harness, arguably the most important, but it's also a scarce resource and you should use it as little as possible.
 
 # Humani Harness
 
 A model-agnostic coding harness written in Python. Humani is a human-in-the-loop harness; it can call subagents but the intent is for the user to drive. Other harnesses will likely work better for "vibecoding" or massive untouched agent swarms. Humani is opinionated and it believes the best software is written in "centaur mode", which involves a human mind driving a powerful engine. I guess I mixed metaphors there, maybe it's more like Headmaster Transformer mode.
+
+ With Humani, the human is in the driver's seat. The harness is your mighty steed, and the model is a thing the harness *uses*. You can swap on the fly, Humani shouldn't even notice that it is using something else, although model provenance is logged. Humani works best if you use "you" consistently to refer to the harness itself if you use natural language prompts.
 
 ## Featured Features
 
@@ -27,18 +31,18 @@ A model-agnostic coding harness written in Python. Humani is a human-in-the-loop
 * No opaqueness, the model explains what it's doing out loud
 * A robust, hierachical memory system, with per-repo memories and user memories stored in lightweight DBs rather than flat files
 * Increased determinism by restricting model behavior and funneling actions through approved channels
-* Token efficiency; Humani offloads things models are bad at to deterministic tooling, usually achieving the same task with 30-90% fewer tokens
+* Offloading things that should be deterministic to tooling rather inference
 
 ## Getting started
 
 Humani ships with adapters for several API hosts.
 
-Anthropic
-OpenAI
-Gemini
-Vercel
-DeepSeek
-Local Ollama
+* Anthropic
+* OpenAI
+* Gemini
+* Vercel
+* DeepSeek
+* Local Ollama
 
 The existing pattern can be easily and quickly extended to other hosts.
 
@@ -212,6 +216,7 @@ Paste multiline text directly into the interactive prompt. It stays in one edita
 
 Pass `--color` / `--no-color` to force the harness UI colors on or off; without either, it enables them on a TTY and respects `NO_COLOR`.
 - `/image` — attach the system clipboard image to the next model prompt. Works in any terminal on macOS, on Wayland with `wl-paste`, and on X11 with `xclip`. On other setups (including SSH without a forwarded clipboard), use `/image <path>` with a file on the machine running Humani. PNG, JPEG, and WebP files up to 10 MiB are accepted; the selected model must support vision. Each attachment replaces the previous one; use `/image --clear` to discard it before sending. Image bytes are sent to the selected model for that prompt and its tool-call follow-ups, but are not saved in history or replayed in later prompts.
+- `/undo` — preview and confirm reversal of Humani’s latest file-edit turn in this session. It restores the original file contents and removes files created by that turn. It refuses if an affected file no longer matches the recorded edit or if the turn predates undo tracking. It does not rewind Git, shell commands, or other side effects.
 - `/reload` — hot-reload `harness.*` modules from disk and rebuild the loop while keeping the same session transcript
 - `/model <backend> [model_name]` — swap adapters mid-session
 - `/plan <prompt>` — enter planning mode and send a prompt. The model can only call a read-only subagent; your direct REPL commands are unchanged. Follow-up prompts stay in plan mode across `/reload`, model switches, and session resume. Use `/plan` to check the mode or `/plan off` to exit without executing the plan.
