@@ -256,34 +256,49 @@ class TranscriptStore:
             fh.writelines(lines[cut:])
         return archive
 
+    def _read_events_from(self, path: Path, *, compressed: bool) -> list[TranscriptEvent]:
+        out: list[TranscriptEvent] = []
+        if not path.exists():
+            return out
+        opener = (
+            (lambda: gzip.open(path, "rt", encoding="utf-8"))
+            if compressed
+            else (lambda: path.open("r", encoding="utf-8"))
+        )
+        with opener() as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    out.append(TranscriptEvent(**json.loads(line)))
+                except json.JSONDecodeError:
+                    continue
+        return out
+
+    def live_events(self) -> list[TranscriptEvent]:
+        """Events in the live file only -- no archive decompression.
+
+        The live file is the working tail: everything after the most recent
+        compaction checkpoint (the checkpoint itself is the first line once
+        archive_prefix() has run). This is what active context is built from;
+        historical readers use `events()` instead.
+        """
+        return self._read_events_from(self.path, compressed=False)
+
     def events(self) -> list[TranscriptEvent]:
         """All events for this session, oldest first: archives then live file.
 
         Archives hold prefixes cut off at compaction time. Merging them back
-        here keeps every reader (`active_messages`, `/reveal`, `/fork`,
-        summary lookup, event counts) seeing the full history unchanged.
+        here keeps historical readers (`/reveal`, `/fork`, summary lookup,
+        event counts) seeing the full history unchanged. `active_messages`
+        deliberately does NOT use this -- it reads `live_events()` so the
+        model's context path never pays for gzip decompression.
         """
         out: list[TranscriptEvent] = []
-        sources: list[tuple[Path, bool]] = [
-            (p, True) for p in self._archive_paths()
-        ]
-        if self.path.exists():
-            sources.append((self.path, False))
-        for path, compressed in sources:
-            opener = (
-                (lambda p=path: gzip.open(p, "rt", encoding="utf-8"))
-                if compressed
-                else (lambda p=path: p.open("r", encoding="utf-8"))
-            )
-            with opener() as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        out.append(TranscriptEvent(**json.loads(line)))
-                    except json.JSONDecodeError:
-                        continue
+        for path in self._archive_paths():
+            out.extend(self._read_events_from(path, compressed=True))
+        out.extend(self.live_events())
         return out
 
     def active_messages(
@@ -292,7 +307,22 @@ class TranscriptStore:
         *,
         truncate_tool_results: bool = False,
     ) -> list[dict[str, Any]]:
-        all_events = self.events()
+        # Fast path: once a compaction checkpoint is the first event in the
+        # live file, everything archived before it is irrelevant to context
+        # (the previous loop below would have reset start_idx to right before
+        # the last checkpoint anyway). Read only the live file so the model's
+        # context path never decompresses archives. Older transcripts without
+        # archives still work via the full read.
+        live = self.live_events()
+        if live and live[0].kind == "compaction":
+            all_events = live
+        elif self._archive_paths():
+            # Archived history is present but no checkpoint leads the live
+            # file (e.g. an archive was written without a compaction, or a
+            # legacy file). Fall back to the merged view for correctness.
+            all_events = self.events()
+        else:
+            all_events = live
         start_idx = 0
         checkpoint_messages: list[dict[str, Any]] = []
         checkpoint_provider: str | None = None

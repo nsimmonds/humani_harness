@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from harness.adapters.base import ToolCall, TurnResult
 from harness.adapters.mock_adapter import MockAdapter
@@ -136,6 +137,26 @@ class EvalBattery(unittest.TestCase):
             # events() still returns the full history in order.
             self.assertEqual([e.event_id for e in store.events()], full_before)
             self.assertEqual(store.events()[0].payload["message"]["content"], "m0")
+
+    def test_active_messages_does_not_decompress_archives(self) -> None:
+        # The context path must read only the live tail once a compaction
+        # checkpoint leads the live file -- archive decompression is for
+        # historical queries (events(), /reveal, /fork), not every turn.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "s.jsonl"
+            store = TranscriptStore(path, session_id="hot")
+            store.append("turn", {"message": {"role": "user", "content": "m0"}})
+            cut = store.append("compaction", {"messages": [{"role": "user", "content": "ck"}]})
+            store.append("turn", {"message": {"role": "user", "content": "after"}})
+            store.archive_prefix(before_event_id=cut.event_id)
+
+            with mock.patch(
+                "harness.transcript.gzip.open",
+                side_effect=AssertionError("active_messages decompressed an archive"),
+            ):
+                msgs = store.active_messages()
+            self.assertEqual([m["content"] for m in msgs], ["ck", "after"])
 
     def test_second_archive_gets_next_number_and_merges_in_order(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
