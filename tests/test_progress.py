@@ -185,12 +185,12 @@ class ScratchpadFiltering(unittest.TestCase):
         buf = io.StringIO()
         prog = TextProgress(stream=buf, color=False)
         prog({"kind": "turn_start", "model": "m"})
-        prog({"kind": "text", "delta": "<scratchpad>first chunk of thinking\n"})
+        prog({"kind": "text", "delta": "<scratchpad>\nfirst chunk of thinking\n"})
         prog({"kind": "text", "delta": "and a second line "})
         # User hits /reveal here.
         prog.toggle_reveal_scratch()
         prog({"kind": "text", "delta": "then more streams in"})
-        prog({"kind": "text", "delta": "</scratchpad> ok"})
+        prog({"kind": "text", "delta": "\n</scratchpad>\nok"})
         prog({"kind": "turn_end", "stop_reason": "end_turn",
               "input_tokens": 0, "output_tokens": 0})
         out = buf.getvalue()
@@ -211,7 +211,7 @@ class ScratchpadFiltering(unittest.TestCase):
         out = self._render(
             [
                 {"kind": "turn_start", "model": "m"},
-                {"kind": "text", "delta": "<scratchpad>here is what qwen said"},
+                {"kind": "text", "delta": "<scratchpad>\nhere is what qwen said"},
                 {"kind": "text", "delta": " but never closed the tag."},
                 {"kind": "turn_end", "stop_reason": "length",
                  "input_tokens": 0, "output_tokens": 0},
@@ -227,26 +227,24 @@ class ScratchpadFiltering(unittest.TestCase):
         out = self._render(
             [
                 {"kind": "turn_start", "model": "m"},
-                {"kind": "text", "delta": "pre <scratchpad>hidden</scratchpad> post"},
+                {"kind": "text", "delta": "\n<scratchpad>\nhidden\n</scratchpad>\npost"},
                 {"kind": "turn_end", "stop_reason": "end_turn",
                  "input_tokens": 0, "output_tokens": 0},
             ]
         )
         self.assertNotIn("did not close", out)
         self.assertNotIn("hidden", out)
-        self.assertIn("pre", out)
         self.assertIn("post", out)
 
     def test_scratchpad_collapsed_hides_content(self) -> None:
         out = self._render(
             [
                 {"kind": "turn_start", "model": "m"},
-                {"kind": "text", "delta": "Before. <scratchpad>secret plan</scratchpad> After."},
+                {"kind": "text", "delta": "<scratchpad>\nsecret plan\n</scratchpad>\nAfter."},
                 {"kind": "turn_end", "stop_reason": "end_turn",
                  "input_tokens": 0, "output_tokens": 0},
             ]
         )
-        self.assertIn("Before.", out)
         self.assertIn("After.", out)
         self.assertIn("thinking", out)
         self.assertNotIn("secret plan", out)
@@ -255,13 +253,12 @@ class ScratchpadFiltering(unittest.TestCase):
         out = self._render(
             [
                 {"kind": "turn_start", "model": "m"},
-                {"kind": "text", "delta": "Before. <scratchpad>secret plan</scratchpad> After."},
+                {"kind": "text", "delta": "<scratchpad>\nsecret plan\n</scratchpad>\nAfter."},
                 {"kind": "turn_end", "stop_reason": "end_turn",
                  "input_tokens": 0, "output_tokens": 0},
             ],
             reveal_scratch=True,
         )
-        self.assertIn("Before.", out)
         self.assertIn("After.", out)
         self.assertIn("secret plan", out)
         # No spinner when revealed from the start.
@@ -273,14 +270,13 @@ class ScratchpadFiltering(unittest.TestCase):
         out = self._render(
             [
                 {"kind": "turn_start", "model": "m"},
-                {"kind": "text", "delta": "Before. <scra"},
-                {"kind": "text", "delta": "tchpad>plan</scratch"},
-                {"kind": "text", "delta": "pad> After."},
+                {"kind": "text", "delta": "<scra"},
+                {"kind": "text", "delta": "tchpad>\nplan\n</scratch"},
+                {"kind": "text", "delta": "pad>\nAfter."},
                 {"kind": "turn_end", "stop_reason": "end_turn",
                  "input_tokens": 0, "output_tokens": 0},
             ]
         )
-        self.assertIn("Before.", out)
         self.assertIn("After.", out)
         self.assertNotIn("<scratchpad>", out)
         self.assertNotIn("</scratchpad>", out)
@@ -293,7 +289,7 @@ class ScratchpadFiltering(unittest.TestCase):
         prog = TextProgress(stream=buf, color=False)
         # Prime the spinner by streaming into a scratchpad.
         prog({"kind": "turn_start", "model": "m"})
-        prog({"kind": "text", "delta": "<scratchpad>hmm"})
+        prog({"kind": "text", "delta": "<scratchpad>\nhmm"})
         self.assertTrue(prog._spinner_active)
         prog.announce("[scratchpad revealed]")
         self.assertFalse(prog._spinner_active)
@@ -351,7 +347,7 @@ class ScratchpadFiltering(unittest.TestCase):
         out = self._render(
             [
                 {"kind": "turn_start", "model": "m"},
-                {"kind": "text", "delta": "<scratchpad>thinking..."},  # unterminated
+                {"kind": "text", "delta": "<scratchpad>\nthinking..."},  # unterminated
                 {"kind": "tool_start", "id": "t1", "name": "read_file"},
                 {"kind": "tool_args_delta", "id": "t1", "json": '{"path":"x"}'},
                 {"kind": "tool_end", "id": "t1"},

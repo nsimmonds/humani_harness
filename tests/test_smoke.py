@@ -290,9 +290,9 @@ class ScratchpadEnforcement(unittest.TestCase):
             shown = []
             adapter = MockAdapter([
                 TurnResult(text="Rejected text", tool_calls=[ToolCall("bad", "run_command", {})]),
-                TurnResult(text="<scratchpad>unneeded this turn</scratchpad>",
+                TurnResult(text="<scratchpad>\nunneeded this turn\n</scratchpad>",
                            tool_calls=[ToolCall("good", "read_file", {})]),
-                TurnResult(text="<scratchpad>unneeded this turn</scratchpad>Done"),
+                TurnResult(text="<scratchpad>\nunneeded this turn\n</scratchpad>\nDone"),
             ])
             loop = HarnessLoop(root, adapter, store, RulesLoader(root), CommandRunner(root),
                                require_scratchpad=True, on_event=shown.append)
@@ -324,15 +324,17 @@ class ScratchpadEnforcement(unittest.TestCase):
                     on_event({"kind": "text", "delta": "_summary>"})
                     self.fail("The mismatched chunk should abort the stream")
                 on_event({"kind": "text", "delta": ">"})
-                self.assertEqual([event["delta"] for event in shown], ["<scratchpad", ">"])
-                on_event({"kind": "text", "delta": "</scratchpad>Done"})
-                self.assertEqual(shown[-1]["delta"], "</scratchpad>Done")
-                return TurnResult(text="<scratchpad></scratchpad>Done")
+                self.assertEqual(shown, [])
+                on_event({"kind": "text", "delta": "\n"})
+                self.assertEqual([event["delta"] for event in shown], ["<scratchpad", ">", "\n"])
+                on_event({"kind": "text", "delta": "</scratchpad>\nDone"})
+                self.assertEqual(shown[-1]["delta"], "</scratchpad>\nDone")
+                return TurnResult(text="<scratchpad>\n</scratchpad>\nDone")
 
             loop = HarnessLoop(root, adapter, store, RulesLoader(root), CommandRunner(root),
                                require_scratchpad=True, on_event=shown.append)
             with mock.patch.object(adapter, "complete", side_effect=complete):
-                self.assertEqual(loop.step("Go", max_turns=1), "<scratchpad></scratchpad>Done")
+                self.assertEqual(loop.step("Go", max_turns=1), "<scratchpad>\n</scratchpad>\nDone")
             self.assertEqual(attempts, 2)
 
     def test_incomplete_or_summary_only_openers_fail_after_one_retry(self) -> None:

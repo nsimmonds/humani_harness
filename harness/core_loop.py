@@ -20,9 +20,8 @@ from .model_tools import EDIT_TOOL_NAME, PLAN_TOOL_NAME, build_model_tools, plan
 from .subagent import spawn_subagent
 from .tool_result_store import ToolResultStore
 from .ui import strip_ansi
-from .transcript import (
-    TranscriptStore, is_memory_load_message, strip_scratchpads, without_message_metadata,
-)
+from .transcript import TranscriptStore, is_memory_load_message, without_message_metadata
+from .scratchpad import LINE_FRAMING, ScratchpadParser, parse_scratchpad
 
 
 # `<<WORD`, `<< WORD`, `<<-WORD`, `<<'WORD'`, `<<"WORD"`, and the `<<<` (herestring)
@@ -37,9 +36,6 @@ _HEREDOC_RE = re.compile(r"<<-?\s*[\"']?\w+[\"']?|<<<")
 RUN_COMMAND_HINT = "\n[instead of calling run_command, consider native tools]"
 
 
-_SCRATCHPAD_OPEN = "<scratchpad>"
-
-
 class _ScratchpadRejected(Exception):
     """Stop consuming the adapter stream when its opening block is invalid."""
 
@@ -48,6 +44,7 @@ class _ScratchpadStream:
     def __init__(self, forward: OnEvent | None) -> None:
         self.forward = forward
         self.prefix = ""
+        self.parser = ScratchpadParser()
         self.pending: list[dict[str, Any]] = []
         self.accepted = False
 
@@ -58,9 +55,10 @@ class _ScratchpadStream:
             return
         if event.get("kind") == "text":
             self.prefix += event.get("delta", "")
-            if self.prefix.startswith(_SCRATCHPAD_OPEN):
+            self.parser.feed(event.get("delta", ""))
+            if self.parser.opened:
                 self.accepted = True
-            elif not _SCRATCHPAD_OPEN.startswith(self.prefix):
+            elif self.parser.state == "plain":
                 raise _ScratchpadRejected
         if self.forward is not None:
             self.pending.append(event)
@@ -76,8 +74,8 @@ class _ScratchpadStream:
 
 _SCRATCHPAD_NUDGE = (
     "Your last reply was rejected and none of its tools ran. Start your retry "
-    "with <scratchpad> as the exact first characters. A brief public progress note is enough; "
-    "use <scratchpad>unneeded this turn</scratchpad> if no note is needed."
+    "with <scratchpad> alone on the first nonblank line, a brief public note "
+    "or 'unneeded this turn' on the next line, and </scratchpad> on its own line."
 )
 
 
@@ -779,7 +777,7 @@ class HarnessLoop:
                 compacted = self.adapter.compact(for_compact)
                 compaction_event = self.transcript.append(
                     "compaction",
-                    {"messages": compacted},
+                    {"messages": compacted, "scratchpad_rendered": True},
                     provider=self.adapter.provider,
                     model=self.adapter.name,
                 )
@@ -824,7 +822,8 @@ class HarnessLoop:
             else:
                 self.last_input_tokens = result.input_tokens
 
-            if gate is not None and (result is None or not result.text.startswith(_SCRATCHPAD_OPEN)):
+            frame = parse_scratchpad(result.text) if result is not None else None
+            if gate is not None and (frame is None or not frame.opened):
                 self.transcript.append(
                     "scratchpad_rejected",
                     {
@@ -858,6 +857,7 @@ class HarnessLoop:
             assistant_event = self.transcript.append(
                 "turn",
                 {
+                    "scratchpad_framing": LINE_FRAMING,
                     "message": {
                         "role": "assistant",
                         "content": result.text,
@@ -881,13 +881,15 @@ class HarnessLoop:
                     result.text,
                     current_backend=self.adapter.provider,
                     current_model=self.adapter.name,
+                    framing=LINE_FRAMING,
                 )
             except Exception:
                 # Summarization is best-effort; never let it break the loop.
                 pass
 
             if recovering or not result.tool_calls:
-                if strip_ansi(strip_scratchpads(result.text)).strip():
+                assert frame is not None
+                if strip_ansi(frame.render(result.text)).strip():
                     return result.text
                 if recovering:
                     notice = "The model ended without a visible reply."

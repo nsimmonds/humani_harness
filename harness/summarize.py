@@ -34,7 +34,8 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from .transcript import TranscriptStore, _SCRATCH_RE
+from .transcript import TranscriptStore
+from .scratchpad import parse_scratchpad
 
 
 SKIP_THRESHOLD_CHARS = 1024
@@ -74,22 +75,6 @@ def _ollama_host() -> str:
     if "://" not in host:
         host = f"http://{host}"
     return host
-
-
-def _extract_scratchpad_bodies(content: str) -> list[tuple[int, str]]:
-    """Return [(block_index, body), ...] for each scratchpad in `content`.
-
-    `body` excludes the surrounding tags. An unterminated open tag yields
-    everything after it (same convention as the elision regex).
-    """
-    out: list[tuple[int, str]] = []
-    for i, m in enumerate(_SCRATCH_RE.finditer(content)):
-        block = m.group(0)
-        body = block[len("<scratchpad>"):]
-        if body.endswith("</scratchpad>"):
-            body = body[: -len("</scratchpad>")]
-        out.append((i, body))
-    return out
 
 
 def _request_summary(body: str, model: str, host: str) -> tuple[str, str]:
@@ -139,6 +124,7 @@ def summarize_assistant_turn(
     *,
     current_backend: str,
     current_model: str,
+    framing: int | None = None,
 ) -> None:
     """Compute summaries for an assistant turn's scratchpads and persist them.
 
@@ -151,7 +137,7 @@ def summarize_assistant_turn(
     if not isinstance(content, str) or "<scratchpad>" not in content:
         return
 
-    blocks = _extract_scratchpad_bodies(content)
+    blocks = [(i, block.body) for i, block in enumerate(parse_scratchpad(content, framing).blocks)]
     if not blocks:
         return
 

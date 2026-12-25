@@ -42,6 +42,7 @@ from .subagent import SubagentResult, spawn_subagent
 from .model_tools import tool_menu
 from .tool_result_store import ToolResultStore, default_store_path as default_tool_result_store_path
 from .transcript import TranscriptStore, fork_transcript
+from .scratchpad import parse_scratchpad
 from .ui import Palette, strip_ansi, supports_color
 
 
@@ -461,9 +462,12 @@ def handle_reload(state: ReplState) -> None:
             require_scratchpad=True,
             reload=False,
         )
-        # `rebuild_loop` doesn't know about the progress formatter; reattach
-        # so the user keeps seeing live updates post-reload.
-        new_loop.on_event = state.progress
+        # Rebuild the formatter too: an old instance retains the old parser.
+        progress = build_progress(getattr(state.progress, "color", None))
+        if hasattr(progress, "reveal_scratch") and hasattr(state.progress, "reveal_scratch"):
+            progress.reveal_scratch = state.progress.reveal_scratch
+        new_loop.on_event = state.progress = progress
+        state.store = new_loop.transcript
         state.loop = new_loop
         print(palette.ok(f"Reloaded {len(reloaded)} modules: {', '.join(reloaded)}"))
     except Exception as exc:
@@ -669,6 +673,8 @@ def handle_prompt(state: ReplState, line: str, *, premium: bool = False, downgra
         # here would double every assistant message. NullProgress (piped /
         # non-TTY) hasn't shown anything, so we print the full reply then.
         if not getattr(state.progress, "streams_text", False):
+            if parse_scratchpad(reply).malformed:
+                print("[scratchpad did not close; showing original text]", file=sys.stderr)
             print("\n" + palette.reply(reply))
     except Exception as exc:
         print("\n" + palette.error(f"Error: {exc}"))
@@ -885,31 +891,8 @@ class CtrlBPoller:
             self._start()
 
 
-_SCRATCH_OPEN = "<scratchpad>"
-_SCRATCH_CLOSE = "</scratchpad>"
-
-
-def _extract_scratchpads(text: str) -> list[str]:
-    """Pull every `<scratchpad>...</scratchpad>` block out of `text`.
-
-    An unterminated open tag yields everything after it (the model may have
-    been length-cut before writing the close). Nested tags aren't expected
-    and aren't handled -- we take the first close after each open.
-    """
-    blocks: list[str] = []
-    i = 0
-    while True:
-        start = text.find(_SCRATCH_OPEN, i)
-        if start < 0:
-            break
-        body_start = start + len(_SCRATCH_OPEN)
-        end = text.find(_SCRATCH_CLOSE, body_start)
-        if end < 0:
-            blocks.append(text[body_start:])
-            break
-        blocks.append(text[body_start:end])
-        i = end + len(_SCRATCH_CLOSE)
-    return blocks
+def _extract_scratchpads(text: str, framing: int | None = None) -> list[str]:
+    return [block.body for block in parse_scratchpad(text, framing).blocks]
 
 
 def _iter_assistant_turns(store: TranscriptStore):
@@ -927,7 +910,7 @@ def _iter_assistant_turns(store: TranscriptStore):
         if msg.get("role") != "assistant":
             continue
         idx += 1
-        yield idx, ev.model, str(msg.get("content") or "")
+        yield idx, ev.model, str(msg.get("content") or ""), ev.payload.get("scratchpad_framing")
 
 
 def _parse_reveal_arg(line: str) -> int | None:
@@ -976,9 +959,12 @@ def handle_reveal(state: ReplState, line: str = "/reveal") -> None:
     shown = 0
     any_turn_seen = False
 
-    for idx, model, text in _iter_assistant_turns(state.store):
+    for idx, model, text, framing in _iter_assistant_turns(state.store):
         any_turn_seen = True
-        blocks = _extract_scratchpads(text)
+        frame = parse_scratchpad(text, framing)
+        if frame.malformed:
+            print(palette.info(f"Turn -{idx}: scratchpad did not close; original text is in /browse."))
+        blocks = [block.body for block in frame.blocks]
         if not blocks:
             continue
         label = "last turn" if idx == 1 else f"turn -{idx}"
@@ -1014,31 +1000,16 @@ def handle_reveal(state: ReplState, line: str = "/reveal") -> None:
 # and matches the style of the rest of the REPL.
 
 
-def _strip_scratchpads(text: str) -> str:
-    """Return `text` with every `<scratchpad>...</scratchpad>` block removed.
-
-    Used by the browser's reply-body view so the user sees only what the
-    model said to them, without the thinking inline. Unterminated opens
-    (no close tag) drop everything from the open to end-of-text -- same
-    policy as `_extract_scratchpads` returning the tail.
-    """
-    out: list[str] = []
-    i = 0
-    while True:
-        start = text.find(_SCRATCH_OPEN, i)
-        if start < 0:
-            out.append(text[i:])
-            break
-        out.append(text[i:start])
-        end = text.find(_SCRATCH_CLOSE, start + len(_SCRATCH_OPEN))
-        if end < 0:
-            break  # unterminated open eats the rest
-        i = end + len(_SCRATCH_CLOSE)
-    # Collapse the double-blank-lines left behind by excision.
-    joined = "".join(out)
-    while "\n\n\n" in joined:
-        joined = joined.replace("\n\n\n", "\n\n")
-    return joined.strip("\n")
+def _strip_scratchpads(text: str, framing: int | None = None) -> str:
+    frame = parse_scratchpad(text, framing)
+    if frame.malformed:
+        return "[scratchpad did not close]\n" + text
+    reply = frame.render(text)
+    if framing is None:
+        while "\n\n\n" in reply:
+            reply = reply.replace("\n\n\n", "\n\n")
+        return reply.strip("\n")
+    return reply
 
 
 @dataclass
@@ -1054,6 +1025,7 @@ class _BrowseTurn:
     model: str | None
     assistant_text: str
     user_prompt: str | None
+    framing: int | None = None
     tool_results: list[tuple[str, str, bool]] = field(default_factory=list)
 
 
@@ -1089,6 +1061,7 @@ def _collect_browse_turns(store: TranscriptStore) -> list[_BrowseTurn]:
                 model=ev.model,
                 assistant_text=content,
                 user_prompt=pending_user,
+                framing=ev.payload.get("scratchpad_framing"),
             )
             turns.append(turn)
             for call in msg.get("tool_calls") or []:
@@ -1211,7 +1184,7 @@ def _render_browse_frame(
         out.append(palette.info("--- user prompt ---") + "\n")
         out.append((turn.user_prompt.strip("\n") if turn.user_prompt else "(none recorded)") + "\n\n")
     if show_scratch:
-        blocks = _extract_scratchpads(turn.assistant_text)
+        blocks = _extract_scratchpads(turn.assistant_text, turn.framing)
         out.append(palette.info("--- scratchpad(s) ---") + "\n")
         if blocks:
             for i, block in enumerate(blocks):
@@ -1223,7 +1196,7 @@ def _render_browse_frame(
         out.append("\n")
     if show_reply:
         out.append(palette.info("--- reply ---") + "\n")
-        body = _strip_scratchpads(turn.assistant_text)
+        body = _strip_scratchpads(turn.assistant_text, turn.framing)
         out.append((body or "(empty)") + "\n\n")
     tool_results = _render_browse_tool_results(palette, turn)
     if tool_results:
@@ -1338,7 +1311,7 @@ def _handle_browse_line(state: ReplState, turns: list["_BrowseTurn"]) -> None:
             print(palette.info("--- user prompt ---"))
             print(turn.user_prompt.strip("\n") if turn.user_prompt else "(none recorded)")
         if show_scratch:
-            blocks = _extract_scratchpads(turn.assistant_text)
+            blocks = _extract_scratchpads(turn.assistant_text, turn.framing)
             print(palette.info("--- scratchpad(s) ---"))
             if blocks:
                 for i, block in enumerate(blocks):
@@ -1349,7 +1322,7 @@ def _handle_browse_line(state: ReplState, turns: list["_BrowseTurn"]) -> None:
                 print("(none)")
         if show_reply:
             print(palette.info("--- reply ---"))
-            print(_strip_scratchpads(turn.assistant_text) or "(empty)")
+            print(_strip_scratchpads(turn.assistant_text, turn.framing) or "(empty)")
         tool_results = _render_browse_tool_results(palette, turn)
         if tool_results:
             print(tool_results)
@@ -1636,7 +1609,10 @@ def run_oneshot(
         tool_result_store=ToolResultStore(default_tool_result_store_path(session_path)),
         require_scratchpad=True,
     )
-    print(loop.step(prompt))
+    reply = loop.step(prompt)
+    if not getattr(progress, "streams_text", False) and parse_scratchpad(reply).malformed:
+        print("[scratchpad did not close; showing original text]", file=sys.stderr)
+    print(reply)
 
 
 # ---- Argparse + dispatch --------------------------------------------------

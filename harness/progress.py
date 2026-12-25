@@ -15,6 +15,8 @@ import re
 import sys
 from typing import Any, TextIO
 
+from .scratchpad import ScratchpadParser
+
 
 class NullProgress:
     """No-op formatter. Used in piped/non-TTY contexts and in tests."""
@@ -48,8 +50,6 @@ class TextProgress:
     _MAX_PREVIEW_VALUE = 80
     _MAX_THINKING_LINE = 200
 
-    _SCRATCH_OPEN = "<scratchpad>"
-    _SCRATCH_CLOSE = "</scratchpad>"
     _SPINNER_FRAMES = "|/-\\"
 
     # Caller (handle_prompt) reads this to decide whether it must print the
@@ -81,19 +81,10 @@ class TextProgress:
         self._in_text = False
         self._in_thinking = False
 
-        # Scratchpad state.
-        #
-        # `_match_pos` is the length of the currently-matched prefix of the
-        # tag we're hunting for (OPEN when outside a scratchpad, CLOSE when
-        # inside). It walks forward one character at a time. On a mismatch
-        # it falls back to the longest proper border that still matches the
-        # new input -- we compute this by rewinding in `_advance_match`.
-        # This is just the KMP idea, specialized to one fixed string at a
-        # time. The FSM never looks ahead, never searches, never cares what
-        # surrounds the tag (backticks, code fences, prose -- all irrelevant);
-        # it reacts to exactly one byte sequence and nothing else.
-        self._match_pos = 0
-        self._match_buf: list[str] = []  # held chars while match is in progress
+        # Keep the original frame until it closes, so malformed output can
+        # be restored verbatim. The smaller reveal buffer is for Ctrl-B.
+        self._scratch_parser = ScratchpadParser()
+        self._frame_parts: list[str] = []
         self._in_scratch = False
         self._spinner_idx = 0
         self._spinner_active = False  # a spinner line is currently displayed
@@ -190,8 +181,8 @@ class TextProgress:
         self._tool_printed.clear()
         self._in_text = False
         self._in_thinking = False
-        self._match_pos = 0
-        self._match_buf.clear()
+        self._scratch_parser = ScratchpadParser()
+        self._frame_parts.clear()
         self._in_scratch = False
         self._spinner_active = False
         self._scratch_buf.clear()
@@ -203,88 +194,21 @@ class TextProgress:
         delta = event.get("delta", "")
         if not delta:
             return
-        self._feed_text(delta)
+        self._render_segments(self._scratch_parser.feed(delta))
 
-    # ---- Scratchpad state machine --------------------------------------
-    #
-    # Character-by-character FSM. Each incoming character either:
-    #   - advances our match into the current target tag (OPEN or CLOSE),
-    #   - completes the target tag (transition in/out of scratch), or
-    #   - fails the match, at which point any partially-matched characters
-    #     are flushed as ordinary content and we start over.
-    #
-    # The FSM has no notion of surrounding context (backticks, code fences,
-    # prose, nesting). It reacts to exactly one byte sequence at a time and
-    # nothing else. This is the point: the model cannot induce harness state
-    # changes except by emitting that exact sequence contiguously.
-
-    def _feed_text(self, delta: str) -> None:
-        for ch in delta:
-            self._feed_char(ch)
-
-    def _current_target(self) -> str:
-        return self._SCRATCH_CLOSE if self._in_scratch else self._SCRATCH_OPEN
-
-    def _emit_current(self, text: str) -> None:
-        """Dispatch content to either normal or scratch output depending on
-        which side of a tag the FSM currently sits on."""
-        if not text:
-            return
-        if self._in_scratch:
-            self._emit_scratch_content(text)
-        else:
-            self._emit_normal(text)
-
-    def _feed_char(self, ch: str) -> None:
-        target = self._current_target()
-        # Fast path: no match in progress and this char doesn't start one.
-        if self._match_pos == 0 and ch != target[0]:
-            self._emit_current(ch)
-            return
-
-        # Char extends the current partial match.
-        if ch == target[self._match_pos]:
-            self._match_buf.append(ch)
-            self._match_pos += 1
-            if self._match_pos == len(target):
-                # Full tag matched. Discard the held buffer (it's the tag
-                # itself, not content) and flip state.
-                self._match_buf.clear()
-                self._match_pos = 0
-                if self._in_scratch:
-                    self._exit_scratch()
-                else:
-                    self._enter_scratch()
-            return
-
-        # Mismatch. The characters we held were a false alarm -- they belong
-        # in the output as-is. Flush them, then retry this character from a
-        # clean state (it might itself start a new match, e.g. the "<" in
-        # "<<scratchpad>").
-        held = "".join(self._match_buf)
-        self._match_buf.clear()
-        self._match_pos = 0
-        self._emit_current(held)
-        # Retry: the current char may begin a fresh match.
-        if ch == target[0]:
-            self._match_buf.append(ch)
-            self._match_pos = 1
-        else:
-            self._emit_current(ch)
-
-    def _flush_pending_match(self) -> None:
-        """Emit any in-progress partial match as ordinary content.
-
-        Called at turn boundaries so a partial tag held across the end of a
-        stream (e.g. model stopped after emitting "</scratch") doesn't get
-        silently dropped.
-        """
-        if not self._match_buf:
-            return
-        held = "".join(self._match_buf)
-        self._match_buf.clear()
-        self._match_pos = 0
-        self._emit_current(held)
+    def _render_segments(self, segments: list[tuple[str, str]]) -> None:
+        for kind, text in segments:
+            if kind == "open":
+                self._frame_parts = [text]
+                self._enter_scratch()
+            elif kind == "body":
+                self._frame_parts.append(text)
+                self._emit_scratch_content(text)
+            elif kind == "close":
+                self._frame_parts.clear()
+                self._exit_scratch()
+            else:
+                self._emit_normal(text)
 
     def _emit_normal(self, text: str) -> None:
         if not text:
@@ -418,24 +342,15 @@ class TextProgress:
         self._maybe_print_tool(tid, force=True)
 
     def _on_turn_end(self, event: dict[str, Any]) -> None:
-        # Any characters held mid-match at end of stream were a partial tag
-        # that never completed -- flush them as content so nothing is lost.
-        self._flush_pending_match()
-        # If the model opened <scratchpad> and never closed it, reveal what
-        # we would have otherwise hidden. Common with Qwen-class models that
-        # wrap entire replies in <scratchpad>; without this the user sees a
-        # spinner and nothing else.
-        if self._in_scratch and self._scratch_buf:
-            if self._spinner_active:
-                self._clear_spinner_line()
-            self._write(self._dim(
-                "(scratchpad did not close; revealing buffered content)\n"
-            ))
-            buffered = "".join(self._scratch_buf)
-            self._stream_dimmed_scratch(buffered)
-            self._scratch_buf.clear()
-            self._scratch_buf_len = 0
-            self._in_scratch = False
+        # Resolve the last line even if the adapter omitted a final newline.
+        self._render_segments(self._scratch_parser.finish())
+        self._scratch_parser = ScratchpadParser()
+        if self._in_scratch:
+            raw = "".join(self._frame_parts)
+            self._frame_parts.clear()
+            self._exit_scratch()
+            self._write(self._dim("(scratchpad did not close; showing original text)\n"))
+            self._emit_normal(raw)
         follows_reply = self._in_text
         self._close_inline_streams()
         stop = event.get("stop_reason") or ""

@@ -3,13 +3,14 @@ from __future__ import annotations
 import gzip
 import json
 import os
-import re
 import shutil
 import time
 import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
+
+from .scratchpad import parse_scratchpad
 
 EventKind = Literal[
     "turn", "tool_result", "edit", "compaction", "external_run",
@@ -26,16 +27,6 @@ EventKind = Literal[
 # in plain text"). We elide them on the way to the adapter while leaving
 # the on-disk transcript untouched; `/reveal` reads them from disk when the
 # user wants them back. Set HUMANI_KEEP_SCRATCHPAD=1 to disable.
-_SCRATCH_RE = re.compile(
-    r"<scratchpad>.*?(?:</scratchpad>|\Z)",
-    re.DOTALL,
-)
-
-def strip_scratchpads(text: str) -> str:
-    """Remove scratchpad blocks, including any unterminated trailing block."""
-    return _SCRATCH_RE.sub("", text)
-
-
 # Total rendered size cap for a single tool_result (head + recall suffix).
 # Picked large enough to swallow most run_command outputs and short file
 # reads whole (so the model doesn't round-trip through recall_tool_result
@@ -47,33 +38,18 @@ _TOOL_RESULT_TOTAL_CHARS = 1024
 def _elide_scratchpad(
     content: str,
     summaries: dict[int, dict[str, Any]] | None = None,
+    framing: int | None = None,
 ) -> str:
-    """Replace each <scratchpad>...</scratchpad> block in `content`.
-
-    If `summaries` has an entry keyed by the block's 0-based index with
-    `status == "ok"`, the block becomes `[scratchpad summary: <text>]`.
-    If status is `too_complex` or `failed` -- or no summary is present --
-    we fall back to `[scratchpad elided: N chars]` so the model still sees
-    structure and knows something was there.
-
-    An open tag with no close (length-cut turn) elides to end-of-string.
-    """
+    """Replace recognized blocks with their summaries or size markers."""
     summaries = summaries or {}
-    counter = {"i": 0}
 
-    def _repl(m: re.Match[str]) -> str:
-        i = counter["i"]
-        counter["i"] += 1
-        block = m.group(0)
-        inner = block[len("<scratchpad>"):]
-        if inner.endswith("</scratchpad>"):
-            inner = inner[: -len("</scratchpad>")]
-        summ = summaries.get(i)
+    def _repl(index: int, inner: str) -> str:
+        summ = summaries.get(index)
         if summ and summ.get("status") == "ok":
             return f"[scratchpad summary: {summ.get('summary', '').strip()}]"
         return f"[scratchpad elided: {len(inner)} chars]"
 
-    return _SCRATCH_RE.sub(_repl, content)
+    return parse_scratchpad(content, framing).render(content, _repl)
 
 
 def _scratchpad_elision_enabled() -> bool:
@@ -326,6 +302,7 @@ class TranscriptStore:
         start_idx = 0
         checkpoint_messages: list[dict[str, Any]] = []
         checkpoint_provider: str | None = None
+        checkpoint_rendered = False
 
         for idx, ev in enumerate(all_events):
             if ev.kind == "compaction":
@@ -336,6 +313,7 @@ class TranscriptStore:
                 # active_messages() first, so they were already provider-filtered
                 # to this adapter at compaction time.
                 checkpoint_provider = ev.provider
+                checkpoint_rendered = ev.payload.get("scratchpad_rendered") is True
 
         strip_checkpoint_reasoning = (
             target_provider is not None
@@ -356,14 +334,15 @@ class TranscriptStore:
             if isinstance(src, str) and isinstance(idx, int):
                 summaries_by_source.setdefault(src, {})[idx] = ev.payload
 
-        def _maybe_elide(msg: dict[str, Any], *, event_id: str | None = None) -> dict[str, Any]:
+        def _maybe_elide(msg: dict[str, Any], *, event_id: str | None = None,
+                         framing: int | None = None) -> dict[str, Any]:
             if not elide_scratch or msg.get("role") != "assistant":
                 return msg
             content = msg.get("content")
             if not isinstance(content, str) or "<scratchpad>" not in content:
                 return msg
             summaries = summaries_by_source.get(event_id or "", {})
-            msg["content"] = _elide_scratchpad(content, summaries)
+            msg["content"] = _elide_scratchpad(content, summaries, framing)
             return msg
 
         messages: list[dict[str, Any]] = []
@@ -375,7 +354,7 @@ class TranscriptStore:
             copied.pop("opaque_reasoning", None)
             if strip_checkpoint_reasoning:
                 copied.pop("reasoning", None)
-            messages.append(_maybe_elide(copied))
+            messages.append(copied if checkpoint_rendered else _maybe_elide(copied))
 
         for ev in all_events[start_idx:]:
             if ev.kind == "turn":
@@ -383,7 +362,9 @@ class TranscriptStore:
                 msg.pop("opaque_reasoning", None)
                 if target_provider and ev.provider and ev.provider != target_provider:
                     msg.pop("reasoning", None)
-                messages.append(_maybe_elide(msg, event_id=ev.event_id))
+                messages.append(_maybe_elide(
+                    msg, event_id=ev.event_id, framing=ev.payload.get("scratchpad_framing"),
+                ))
             elif ev.kind == "shell":
                 messages.append({"role": "user", "content": render_shell_event(ev.payload)})
             elif ev.kind == "memory_load":
