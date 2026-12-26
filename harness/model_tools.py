@@ -86,10 +86,8 @@ def read_manifest(path: Path, *, raw: bytes | None = None) -> dict[str, Any]:
         raise ValueError('parameters must be an object schema')
     if 'model' in data:
         _validate_model(data['model'])
-    if data.get('entrypoint') == 'action:generate_image' and data.get('model') != {
-        'backend': 'openai', 'name': 'gpt-image-1',
-    }:
-        raise ValueError('image generation requires model openai:gpt-image-1')
+    if data.get('entrypoint') == 'action:generate_image' and data.get('model', {}).get('backend') != 'openai':
+        raise ValueError('image generation requires an OpenAI model')
     hooks = data.get('hooks', {})
     if not isinstance(hooks, dict) or hooks.keys() - {'before', 'after'}:
         raise ValueError('expected before and/or after hooks')

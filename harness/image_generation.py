@@ -10,7 +10,25 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from .ui import strip_ansi
+
 _MAX_RESPONSE = 24 * 1024 * 1024
+_MAX_ERROR_RESPONSE = 16 * 1024
+
+
+def _error_output(response: http.client.HTTPResponse) -> str:
+    fallback = f"Image generation failed (HTTP {response.status})."
+    try:
+        raw = response.read(_MAX_ERROR_RESPONSE + 1)
+        if len(raw) > _MAX_ERROR_RESPONSE:
+            return fallback
+        message = json.loads(raw)["error"]["message"]
+    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+        return fallback
+    if not isinstance(message, str):
+        return fallback
+    text = "".join(c for c in strip_ansi(message) if c.isprintable() or c in "\n\t")
+    return text.strip() or fallback
 
 
 def generate_image(root: Path, arguments: dict[str, Any], *, model: str) -> tuple[str, bool]:
@@ -32,7 +50,7 @@ def generate_image(root: Path, arguments: dict[str, Any], *, model: str) -> tupl
         })
         response = connection.getresponse()
         if response.status != 200:
-            return f"Image generation failed (HTTP {response.status}).", True
+            return _error_output(response), True
         raw = response.read(_MAX_RESPONSE + 1)
     except (OSError, ValueError, http.client.HTTPException):
         return "Could not complete the image generation request.", True

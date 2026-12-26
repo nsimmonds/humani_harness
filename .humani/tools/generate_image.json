@@ -2,7 +2,7 @@
   "name": "generate_image",
   "brief": "Generate an image from a text prompt and save it as a PNG in the workspace.",
   "entrypoint": "action:generate_image",
-  "model": {"backend": "openai", "name": "gpt-image-1"},
+  "model": {"backend": "openai", "name": "gpt-image-2.5-flare"},
   "availability": "normal",
   "parameters": {
     "type": "object",
