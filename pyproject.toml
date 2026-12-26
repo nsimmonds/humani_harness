@@ -20,4 +20,4 @@ humani = "harness.app:_console_main"
 packages = ["harness", "harness.adapters"]
 
 [tool.setuptools.package-data]
-harness = ["models.toml"]
+harness = ["models.toml", "tool_manifests/*.json"]

@@ -1,0 +1,18 @@
+{
+  "name": "subagent",
+  "brief": "Model tool to ask a read-only subagent to investigate the workspace.",
+  "entrypoint": "builtin_tools.py:subagent",
+  "availability": "plan",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "prompt"
+    ],
+    "additionalProperties": false
+  }
+}

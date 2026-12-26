@@ -1,0 +1,23 @@
+{
+  "name": "grep",
+  "brief": "Model tool to search workspace text for a literal string.",
+  "entrypoint": "builtin_tools.py:grep",
+  "availability": "normal",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "pattern": {
+        "type": "string",
+        "description": "Case-sensitive text to match; not a regex."
+      },
+      "path": {
+        "type": "string",
+        "description": "Workspace-relative file or directory; defaults to the root."
+      }
+    },
+    "required": [
+      "pattern"
+    ],
+    "additionalProperties": false
+  }
+}

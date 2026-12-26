@@ -1,0 +1,17 @@
+{
+  "name": "run_command",
+  "brief": "Model tool to run a shell command in the workspace.",
+  "entrypoint": "builtin_tools.py:run_command",
+  "availability": "normal",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "command": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "command"
+    ]
+  }
+}

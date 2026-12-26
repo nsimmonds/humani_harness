@@ -1,0 +1,25 @@
+{
+  "name": "run_tests",
+  "brief": "Model tool to run the pytest suite and report pass/fail results.",
+  "entrypoint": "builtin_tools.py:run_tests",
+  "availability": "normal",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "targets": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Test files or node ids relative to the workspace root (e.g. 'tests/test_x.py' or 'tests/test_x.py::TestCase::test_y'). Omit to run the whole tests/ directory."
+      },
+      "extra_args": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Extra pytest flags passed through verbatim (e.g. '-k expr', '-x')."
+      }
+    }
+  }
+}

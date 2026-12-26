@@ -1,0 +1,34 @@
+{
+  "name": "grep_results",
+  "brief": "Model tool to retrieve a bounded page from repo_grep by search ID; use match line numbers for targeted read_file calls.",
+  "entrypoint": "builtin_tools.py:grep_results",
+  "availability": "normal",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "search_id": {
+        "type": "string",
+        "description": "ID returned by repo_grep."
+      },
+      "path": {
+        "type": "string",
+        "description": "Optional exact workspace-relative file from the search."
+      },
+      "offset": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Use next_offset from the previous page; defaults to 0."
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100,
+        "description": "Maximum rows; defaults to 20. A page may contain fewer to stay within the context budget."
+      }
+    },
+    "required": [
+      "search_id"
+    ],
+    "additionalProperties": false
+  }
+}

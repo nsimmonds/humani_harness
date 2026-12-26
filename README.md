@@ -206,6 +206,40 @@ the search after relevant workspace edits. The database survives /reload and
 
 If the model ends a turn without a visible reply, Humani sends `status` once with tools disabled. If the retry is also silent, Humani displays a notice.
 
+### Custom workspace tools
+
+Built-in and workspace tools use the same manifest format and registry. Add a JSON manifest and a sibling Python file in `.humani/tools/`. For example, `workspace_echo.json`:
+
+```json
+{
+  "name": "workspace_echo",
+  "brief": "Echo the supplied message.",
+  "entrypoint": "echo_args.py:execute",
+  "availability": "normal",
+  "parameters": {"type": "object", "properties": {"message": {"type": "string"}}, "required": ["message"]},
+  "hooks": {
+    "before": {"prompt": "Provide a message."},
+    "after": {"prompt": "Report the echo.", "when": "success"}
+  }
+}
+```
+
+In `echo_args.py`:
+
+```python
+def execute(context, arguments, source_event_id):
+    message = arguments.get("message")
+    if not isinstance(message, str):
+        return "message must be a string", True
+    return message, False
+```
+
+The handler takes `(context, arguments, source_event_id)` and returns `(content, is_error)`. The workspace context exposes `repo_root`; it does not expose the live harness. The model sees the JSON Schema directly; the handler validates its arguments. Optional before hooks add guidance to the advertised tool description. After hooks add a follow-up after all results in the batch, on `always`, `success`, or `failure`. The bundled `edit_file` manifest uses `always` for its summary prompt.
+
+Valid manifests appear at startup or after `/reload`. Invalid or old executable-style manifests are skipped with a warning. In normal mode, a valid workspace tool with the same name as a built-in replaces its schema, handler, and hooks. A blocked override does not fall back to the built-in. Workspace tools do not run in plan mode, and discovery never runs workspace code.
+
+Review the manifest and entrypoint, then run `/trust-tool <name>` and confirm to allow that version for the current running session. Trusted tools run without per-call approval. Trust survives `/reload` but is not saved across restarts. If either file changes, calls are blocked until you reload, review the changes, and explicitly trust the new version. Calls run in a separate Python process from the workspace root with your user permissions, not in a security sandbox. The fingerprints cover only the manifest and entrypoint, not code or data the tool loads at runtime.
+
 ## Interactive REPL commands
 
 Paste multiline text directly into the interactive prompt. It stays in one editable draft until you press Enter. To insert a line break while typing, press Esc then Enter. Multiline drafts go to the model as a single prompt, even if a line starts with `!` or `/`. Piped input stays line-based, and `///` still inserts a line break in model prompts.

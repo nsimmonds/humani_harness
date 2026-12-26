@@ -1,0 +1,33 @@
+{
+  "name": "edit_file",
+  "brief": "Model tool to create a workspace file or replace text in one.",
+  "entrypoint": "builtin_tools.py:edit_file",
+  "availability": "normal",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "path": {
+        "type": "string",
+        "description": "UTF-8 file relative to the workspace root."
+      },
+      "old_string": {
+        "type": "string",
+        "description": "Unique exact text to replace. Use an empty string to create a new file (parent directory must exist)."
+      },
+      "new_string": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "path",
+      "old_string",
+      "new_string"
+    ]
+  },
+  "hooks": {
+    "after": {
+      "prompt": "Summarize what was just edited",
+      "when": "always"
+    }
+  }
+}

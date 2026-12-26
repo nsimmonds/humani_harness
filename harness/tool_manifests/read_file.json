@@ -1,0 +1,26 @@
+{
+  "name": "read_file",
+  "brief": "Model tool to read a file or line range.",
+  "entrypoint": "builtin_tools.py:read_file",
+  "availability": "normal",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "path": {
+        "type": "string",
+        "description": "UTF-8 file relative to the workspace root."
+      },
+      "start_line": {
+        "type": "integer",
+        "description": "First line to read, 1-indexed and inclusive."
+      },
+      "end_line": {
+        "type": "integer",
+        "description": "Last line to read, 1-indexed and inclusive."
+      }
+    },
+    "required": [
+      "path"
+    ]
+  }
+}

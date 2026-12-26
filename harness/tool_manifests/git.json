@@ -1,0 +1,32 @@
+{
+  "name": "git",
+  "brief": "Model tool to inspect changes, stage paths, commit, or push.",
+  "entrypoint": "builtin_tools.py:git",
+  "availability": "normal",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "command": {
+        "type": "string",
+        "enum": [
+          "status",
+          "diff",
+          "add",
+          "commit",
+          "push"
+        ]
+      },
+      "args": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Optional arguments. Commit: [\"-m\", \"message\"]. Push: none. Status: --short, --branch, --porcelain. Diff: --staged, --cached, --stat, --name-only, --name-status, --check. Add: explicit workspace-relative paths, no flags or globs."
+      }
+    },
+    "required": [
+      "command"
+    ],
+    "additionalProperties": false
+  }
+}

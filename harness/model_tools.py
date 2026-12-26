@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import Iterable
+from copy import deepcopy
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal
+
+from . import builtin_tools
 
 if TYPE_CHECKING:
     from .core_loop import HarnessLoop
@@ -20,282 +26,132 @@ class ToolRegistration:
     schema: Callable[[HarnessLoop], dict[str, Any]]
     handler: Handler
     availability: Availability
-
-
-_REGISTRY: dict[str, ToolRegistration] = {}
-
-
-def loop_method(name: str) -> Handler:
-    """Resolve the method on the live loop, including after /reload."""
-    def invoke(loop: HarnessLoop, arguments: dict[str, Any], _source: str | None) -> tuple[str, bool]:
-        return getattr(loop, name)(arguments)
-
-    return invoke
-
-
-def model_tool(
-    *, name: str, brief: str, handler: Handler, availability: Availability = "normal",
-    schema_args: Callable[[HarnessLoop], tuple[Any, ...]] | None = None,
-):
-    """Register a schema, dispatch handler, and availability together."""
-    def decorate(factory: Callable[..., dict[str, Any]]):
-        def spec(*args: Any) -> dict[str, Any]:
-            return {**factory(*args), "name": name, "description": brief}
-
-        def schema_for_loop(loop: HarnessLoop) -> dict[str, Any]:
-            return spec(*(schema_args(loop) if schema_args is not None else ()))
-
-        _REGISTRY[name] = ToolRegistration(brief, schema_for_loop, handler, availability)
-        return spec
-
-    return decorate
-
-
-def tool_menu(enabled_names: Iterable[str]) -> str:
-    """Render brief descriptions for tools enabled on this request."""
-    names = sorted(_REGISTRY.keys() & set(enabled_names))
-    if not names:
-        return ""
-    lines = ["Available tools:"]
-    lines.extend(f"- {name}: {_REGISTRY[name].brief}" for name in names)
-    return "\n".join(lines)
-
-
-def registered_tools() -> dict[str, str]:
-    """Return tool briefs for compatibility and debugging."""
-    return {name: tool.brief for name, tool in _REGISTRY.items()}
-
-
-@model_tool(name="run_command", brief="Model tool to run a shell command in the workspace.", handler=loop_method("_run_command"))
-def _run_command_spec() -> dict[str, Any]:
-    return {
-        "parameters": {
-            "type": "object",
-            "properties": {"command": {"type": "string"}},
-            "required": ["command"],
-        },
-    }
-
-@model_tool(name="run_tests", brief="Model tool to run the pytest suite and report pass/fail results.", handler=loop_method("_dispatch_run_tests"))
-def _run_tests_spec() -> dict[str, Any]:
-    return {
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "targets": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": (
-                        "Test files or node ids relative to the workspace root "
-                        "(e.g. 'tests/test_x.py' or 'tests/test_x.py::TestCase::test_y'). "
-                        "Omit to run the whole tests/ directory."
-                    ),
-                },
-                "extra_args": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Extra pytest flags passed through verbatim (e.g. '-k expr', '-x').",
-                },
-            },
-        },
-    }
-
-@model_tool(name="read_file", brief="Model tool to read a file or line range.", handler=loop_method("_read_file"))
-def _read_file_spec() -> dict[str, Any]:
-    return {
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "UTF-8 file relative to the workspace root."},
-                "start_line": {"type": "integer", "description": "First line to read, 1-indexed and inclusive."},
-                "end_line": {"type": "integer", "description": "Last line to read, 1-indexed and inclusive."},
-            },
-            "required": ["path"],
-        },
-    }
-
-@model_tool(name="recall_tool_result", brief="Model tool to retrieve a truncated tool result.", handler=loop_method("_recall_tool_result"), availability="results")
-def _recall_tool_result_spec() -> dict[str, Any]:
-    return {
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "tool_id": {"type": "string", "description": "ID of the original tool call."},
-            },
-            "required": ["tool_id"],
-        },
-    }
-
-@model_tool(
-    name="remember",
-    brief="Model tool to save a fact across sessions with user approval.",
-    handler=lambda loop, args, source: loop._remember(args, source),
-    availability="memory",
-    schema_args=lambda loop: (loop._memory_write_scopes(),),
-)
-def _remember_spec(scopes: tuple[str, ...]) -> dict[str, Any]:
-    properties: dict[str, Any] = {
-        "body": {"type": "string", "description": "Full text of the fact to save."},
-        "hints": {
-            "type": "array",
-            "items": {"type": "string"},
-            "description": "Short lowercase recall labels. Omit for always-on facts.",
-        },
-    }
-    if len(scopes) > 1:
-        properties["scope"] = {
-            "type": "string",
-            "enum": list(scopes),
-            "description": "Defaults to repo. Use user for facts that cross projects.",
-        }
-    return {
-        "parameters": {
-            "type": "object",
-            "properties": properties,
-            "required": ["body"],
-        },
-    }
-
-@model_tool(name="recall", brief="Model tool to find saved facts by hint.", handler=loop_method("_recall"), availability="memory")
-def _recall_spec() -> dict[str, Any]:
-    return {
-        "parameters": {
-            "type": "object",
-            "properties": {"hints": {"type": "array", "items": {"type": "string"}}},
-            "required": ["hints"],
-        },
-    }
-
-@model_tool(name="git", brief="Model tool to inspect changes, stage paths, commit, or push.", handler=loop_method("_dispatch_git"))
-def _git_spec() -> dict[str, Any]:
-    return {
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "command": {"type": "string", "enum": ["status", "diff", "add", "commit", "push"]},
-                "args": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": (
-                        'Optional arguments. Commit: ["-m", "message"]. Push: none. '
-                        'Status: --short, --branch, --porcelain. '
-                        'Diff: --staged, --cached, --stat, --name-only, --name-status, --check. '
-                        'Add: explicit workspace-relative paths, no flags or globs.'
-                    ),
-                },
-            },
-            "required": ["command"],
-            "additionalProperties": False,
-        },
-    }
-
-@model_tool(name="ls", brief="Model tool to list entries in a workspace directory.", handler=lambda loop, args, _: loop._list_workspace("ls", args))
-def _ls_spec() -> dict[str, Any]:
-    return {
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Workspace-relative directory; defaults to the root."},
-            },
-            "additionalProperties": False,
-        },
-    }
-
-@model_tool(name="find", brief="Model tool to find workspace paths by name pattern.", handler=lambda loop, args, _: loop._list_workspace("find", args))
-def _find_spec() -> dict[str, Any]:
-    return {
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Workspace-relative starting directory; defaults to the root."},
-                "pattern": {"type": "string", "description": "Case-sensitive filename glob, such as *.py; defaults to *."},
-            },
-            "additionalProperties": False,
-        },
-    }
-
-@model_tool(name="grep", brief="Model tool to search workspace text for a literal string.", handler=loop_method("_grep_workspace"))
-def _grep_spec() -> dict[str, Any]:
-    return {
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "pattern": {"type": "string", "description": "Case-sensitive text to match; not a regex."},
-                "path": {"type": "string", "description": "Workspace-relative file or directory; defaults to the root."},
-            },
-            "required": ["pattern"],
-            "additionalProperties": False,
-        },
-    }
-
-@model_tool(name="repo_grep", brief="Model tool to search workspace text for a literal string; store matches and return a search ID and file counts. Narrow the search if complete is false.", handler=lambda loop, args, _: loop._repo_search("repo_grep", args))
-def _repo_grep_spec() -> dict[str, Any]:
-    return {
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "pattern": {"type": "string", "description": "Case-sensitive single-line literal string; not a regex."},
-                "path": {"type": "string", "description": "Workspace-relative file or directory; defaults to the root."},
-            },
-            "required": ["pattern"],
-            "additionalProperties": False,
-        },
-    }
-
-@model_tool(name="grep_results", brief="Model tool to retrieve a bounded page from repo_grep by search ID; use match line numbers for targeted read_file calls.", handler=lambda loop, args, _: loop._repo_search("grep_results", args))
-def _grep_results_spec() -> dict[str, Any]:
-    return {
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "search_id": {"type": "string", "description": "ID returned by repo_grep."},
-                "path": {"type": "string", "description": "Optional exact workspace-relative file from the search."},
-                "offset": {"type": "integer", "minimum": 0, "description": "Use next_offset from the previous page; defaults to 0."},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum rows; defaults to 20. A page may contain fewer to stay within the context budget."},
-            },
-            "required": ["search_id"],
-            "additionalProperties": False,
-        },
-    }
+    after: dict[str, Any] | None = None
+    workspace: bool = False
+    trust_files: tuple[tuple[Path, str], ...] = ()
+    model: dict[str, str] | None = None
+    before: dict[str, Any] | None = None
 
 
 EDIT_TOOL_NAME = "edit_file"
 
 
-@model_tool(
-    name=EDIT_TOOL_NAME,
-    handler=loop_method("_edit_file"),
-    brief="Model tool to create a workspace file or replace text in one.",
-)
-def edit_tool_spec() -> dict[str, Any]:
-    return {
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "UTF-8 file relative to the workspace root."},
-                "old_string": {
-                    "type": "string",
-                    "description": "Unique exact text to replace. Use an empty string to create a new file (parent directory must exist).",
-                },
-                "new_string": {"type": "string"},
-            },
-            "required": ["path", "old_string", "new_string"],
-        },
-    }
-
-PLAN_TOOL_NAME = "subagent"
+def manifest_bytes(path: Path) -> bytes:
+    with path.open('rb') as stream:
+        return stream.read(32_769)
 
 
-@model_tool(name=PLAN_TOOL_NAME, brief="Model tool to ask a read-only subagent to investigate the workspace.", handler=loop_method("_plan_subagent"), availability="plan")
-def plan_tool_spec() -> dict[str, Any]:
-    return {
-        "parameters": {
-            "type": "object",
-            "properties": {"prompt": {"type": "string"}},
-            "required": ["prompt"],
-            "additionalProperties": False,
-        },
-    }
+def _validate_model(model: Any) -> None:
+    if (not isinstance(model, dict) or model.keys() != {'backend', 'name'}
+            or model['backend'] not in ('anthropic', 'openai', 'gemini', 'ollama', 'vercel', 'deepseek', 'mock')
+            or not isinstance(model['name'], str) or not model['name'].strip()
+            or not model['name'].isprintable() or len(model['name']) > 240):
+        raise ValueError('model must specify a supported backend and a printable name')
+
+
+def read_manifest(path: Path, *, raw: bytes | None = None) -> dict[str, Any]:
+    raw = manifest_bytes(path) if raw is None else raw
+    if len(raw) > 32_768:
+        raise ValueError('manifest exceeds 32 KiB')
+    data = json.loads(raw)
+    required = {'name', 'brief', 'entrypoint', 'availability', 'parameters'}
+    if not isinstance(data, dict) or not required <= data.keys() or data.keys() - required - {'hooks', 'model'}:
+        raise ValueError('expected name, brief, entrypoint, availability, parameters and optional hooks')
+    name, brief, entrypoint = (data[key] for key in ('name', 'brief', 'entrypoint'))
+    if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,63}', name):
+        raise ValueError('invalid tool name')
+    if not isinstance(brief, str) or not brief.strip() or not brief.isprintable() or len(brief) > 240:
+        raise ValueError('brief must be a short printable line')
+    if not isinstance(entrypoint, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*\.py:[A-Za-z_][A-Za-z0-9_]*', entrypoint):
+        raise ValueError('entrypoint must be a sibling Python file and function')
+    if data['availability'] not in ('normal', 'plan', 'memory', 'results'):
+        raise ValueError('invalid availability')
+    parameters = data['parameters']
+    if not isinstance(parameters, dict) or parameters.get('type') != 'object':
+        raise ValueError('parameters must be an object schema')
+    if 'model' in data:
+        _validate_model(data['model'])
+    hooks = data.get('hooks', {})
+    if not isinstance(hooks, dict) or hooks.keys() - {'before', 'after'}:
+        raise ValueError('expected before and/or after hooks')
+    for phase, hook in hooks.items():
+        keys = {'prompt', 'when'} if phase == 'after' else {'prompt'}
+        if not isinstance(hook, dict) or not keys <= hook.keys() or hook.keys() - keys - {'model'}:
+            raise ValueError(f'invalid {phase} hook')
+        if 'model' in hook:
+            _validate_model(hook['model'])
+        prompt = hook['prompt']
+        if not isinstance(prompt, str) or not prompt.strip() or not prompt.isprintable() or len(prompt) > 500:
+            raise ValueError('hook prompt must be a short printable line')
+        if phase == 'after' and hook['when'] not in ('always', 'success', 'failure'):
+            raise ValueError('invalid after hook condition')
+    json.dumps(parameters, allow_nan=False)
+    return data
+
+
+def register_manifest(data: dict[str, Any], handler: Handler, *, workspace: bool = False) -> ToolRegistration:
+    name, brief = data['name'], data['brief']
+    hooks = data.get('hooks', {})
+
+    def schema(loop: HarnessLoop) -> dict[str, Any]:
+        parameters = deepcopy(data['parameters'])
+        if name == 'remember' and not workspace:
+            scopes = loop._memory_write_scopes()
+            if len(scopes) > 1:
+                parameters['properties']['scope'] = {
+                    'type': 'string', 'enum': list(scopes),
+                    'description': 'Defaults to repo. Use user for facts that cross projects.',
+                }
+        before = hooks.get('before', {}).get('prompt')
+        description = brief
+        if before:
+            description += (' Workspace-provided guidance: ' if workspace else ' ') + before
+        return {'name': name, 'description': description, 'parameters': parameters}
+
+    return ToolRegistration(
+        brief, schema, handler, data['availability'], after=hooks.get('after'),
+        workspace=workspace, model=data.get('model'), before=hooks.get('before'),
+    )
+
+
+def _load_builtins() -> dict[str, ToolRegistration]:
+    tools = {}
+    for path in sorted(Path(__file__).with_name('tool_manifests').glob('*.json')):
+        data = read_manifest(path)
+        module, function = data['entrypoint'].split(':')
+        if module != 'builtin_tools.py' or data['name'] in tools:
+            raise ValueError(f'Invalid bundled manifest: {path.name}')
+        tools[data['name']] = register_manifest(data, getattr(builtin_tools, function))
+    return tools
+
+
+_REGISTRY = _load_builtins()
+
+
+def tool_menu(enabled: Iterable[str | dict[str, Any]]) -> str:
+    """Render advertised schemas, also accepting legacy built-in names."""
+    briefs = {}
+    for tool in enabled:
+        if isinstance(tool, dict):
+            briefs[tool["name"]] = tool["description"]
+        elif tool in _REGISTRY:
+            briefs[tool] = _REGISTRY[tool].brief
+    if not briefs:
+        return ""
+    lines = ["Available tools:"]
+    lines.extend(f"- {name}: {briefs[name]}" for name in sorted(briefs))
+    return "\n".join(lines)
+
+
+def discover_workspace_tools(root: Path) -> dict[str, ToolRegistration]:
+    from .custom_tools import discover_tools
+
+    return discover_tools(root)
+
+
+def registered_tools() -> dict[str, str]:
+    """Return tool briefs for compatibility and debugging."""
+    return {name: tool.brief for name, tool in _REGISTRY.items()}
 
 
 def enabled_tools(loop: HarnessLoop) -> dict[str, ToolRegistration]:
@@ -306,7 +162,10 @@ def enabled_tools(loop: HarnessLoop) -> dict[str, ToolRegistration]:
             allowed.add("memory")
         if loop.tool_result_store is not None:
             allowed.add("results")
-    return {name: tool for name, tool in _REGISTRY.items() if tool.availability in allowed}
+    tools = {name: tool for name, tool in _REGISTRY.items() if tool.availability in allowed}
+    if not loop.plan_mode:
+        tools.update(getattr(loop, "workspace_tools", {}))
+    return tools
 
 
 def build_model_tools(loop: HarnessLoop) -> list[dict[str, Any]]:

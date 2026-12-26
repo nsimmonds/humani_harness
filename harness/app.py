@@ -388,7 +388,7 @@ def _slash_help_entries() -> list[tuple[str, str]]:
 
 
 def _model_tool_help(state: ReplState) -> str:
-    return tool_menu(tool["name"] for tool in state.loop.model_tools())
+    return tool_menu(state.loop.model_tools())
 
 
 def _show_periodic_tip(state: ReplState) -> None:
@@ -440,6 +440,35 @@ def handle_session(state: ReplState) -> None:
     ))
 
 
+def handle_trust_tool(state: ReplState, name: str) -> None:
+    from .custom_tools import trust_matches
+
+    if state.loop.plan_mode:
+        print(state.palette.info("Exit plan mode before trusting a workspace tool."))
+        return
+    tool = getattr(state.loop, "workspace_tools", {}).get(name)
+    if tool is None:
+        print(state.palette.info("Unknown workspace tool. Use /reload after adding a manifest."))
+        return
+    files = tool.trust_files
+    if not trust_matches(tool, files):
+        print(state.palette.error("Workspace tool files changed. Run /reload and review them again."))
+        return
+    print(f"Trust {name!r} for this session? The tool runs with your user permissions.")
+    for path, digest in files:
+        print(f"  {str(path)!r}  SHA-256: {digest}")
+    print("Trust this version? [y/N] ", end="", flush=True)
+    if _read_approval_key() not in ("y", "Y"):
+        print("\nTrust not granted.")
+        return
+    print()
+    if not trust_matches(tool, files):
+        print(state.palette.error("Workspace tool files changed during confirmation. Run /reload."))
+        return
+    state.loop.workspace_tool_trust[name] = files
+    print(state.palette.ok(f"Trusted {name} for this session."))
+
+
 def handle_undo(state: ReplState) -> None:
     if state.loop.plan_mode:
         print(state.palette.info("Exit plan mode before undoing file edits."))
@@ -488,6 +517,7 @@ def handle_reload(state: ReplState) -> None:
         progress = build_progress(getattr(state.progress, "color", None))
         if hasattr(progress, "reveal_scratch") and hasattr(state.progress, "reveal_scratch"):
             progress.reveal_scratch = state.progress.reveal_scratch
+        new_loop.workspace_tool_trust.update(getattr(state.loop, "workspace_tool_trust", {}))
         new_loop.on_event = state.progress = progress
         state.store = new_loop.transcript
         state.loop = new_loop

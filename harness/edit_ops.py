@@ -141,7 +141,8 @@ def plan_undo(events: Iterable[TranscriptEvent], root: Path) -> tuple[str, list[
         payload = event.payload
         if (event.kind == "turn" and payload.get("message", {}).get("role") == "user"
                 and not any(payload.get(key) for key in
-                            ("startup_rules", "status_recovery", "scratchpad_recovery", "edit_followup"))):
+                            ("startup_rules", "status_recovery", "scratchpad_recovery",
+                             "edit_followup", "tool_followup"))):
             turn_id = event.event_id
         elif event.kind == "edit" and payload.get("applied") and turn_id is not None:
             if turn_id != latest_id:

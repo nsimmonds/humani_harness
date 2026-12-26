@@ -1,0 +1,25 @@
+{
+  "name": "remember",
+  "brief": "Model tool to save a fact across sessions with user approval.",
+  "entrypoint": "builtin_tools.py:remember",
+  "availability": "memory",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "body": {
+        "type": "string",
+        "description": "Full text of the fact to save."
+      },
+      "hints": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Short lowercase recall labels. Omit for always-on facts."
+      }
+    },
+    "required": [
+      "body"
+    ]
+  }
+}

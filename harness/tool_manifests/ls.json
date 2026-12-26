@@ -1,0 +1,16 @@
+{
+  "name": "ls",
+  "brief": "Model tool to list entries in a workspace directory.",
+  "entrypoint": "builtin_tools.py:ls",
+  "availability": "normal",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "path": {
+        "type": "string",
+        "description": "Workspace-relative directory; defaults to the root."
+      }
+    },
+    "additionalProperties": false
+  }
+}

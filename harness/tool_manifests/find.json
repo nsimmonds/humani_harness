@@ -1,0 +1,20 @@
+{
+  "name": "find",
+  "brief": "Model tool to find workspace paths by name pattern.",
+  "entrypoint": "builtin_tools.py:find",
+  "availability": "normal",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "path": {
+        "type": "string",
+        "description": "Workspace-relative starting directory; defaults to the root."
+      },
+      "pattern": {
+        "type": "string",
+        "description": "Case-sensitive filename glob, such as *.py; defaults to *."
+      }
+    },
+    "additionalProperties": false
+  }
+}

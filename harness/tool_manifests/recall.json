@@ -1,0 +1,20 @@
+{
+  "name": "recall",
+  "brief": "Model tool to find saved facts by hint.",
+  "entrypoint": "builtin_tools.py:recall",
+  "availability": "memory",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "hints": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "required": [
+      "hints"
+    ]
+  }
+}

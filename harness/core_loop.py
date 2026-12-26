@@ -103,6 +103,8 @@ class HarnessLoop:
         require_scratchpad: bool = False,
     ) -> None:
         self.repo_root = repo_root.resolve()
+        self.workspace_tools = tool_registry.discover_workspace_tools(self.repo_root)
+        self.workspace_tool_trust: dict[str, tuple[tuple[Path, str], ...]] = {}
         self.adapter = adapter
         self.transcript = transcript
         self.rules_loader = rules_loader
@@ -253,7 +255,7 @@ class HarnessLoop:
             prompt = "You are a model-agnostic local coding harness."
         if tools is None:
             tools = self.model_tools()
-        menu = tool_registry.tool_menu(tool["name"] for tool in tools)
+        menu = tool_registry.tool_menu(tools)
         plan_guidance = (
             "Plan mode is active. Investigate through the read-only subagent if needed. "
             "Ask about unresolved decisions and propose a plan and validation steps. "
@@ -894,7 +896,9 @@ class HarnessLoop:
                 recovering = True
                 continue
 
+            followups = []
             for tc in result.tool_calls:
+                registration = tool_registry.enabled_tools(self).get(tc.name)
                 # Every tool_use MUST be followed by a tool_result on disk --
                 # otherwise the next step() rebuilds a transcript the
                 # Anthropic API refuses ("tool_use ids were found without
@@ -918,21 +922,21 @@ class HarnessLoop:
                     is_error = True
                 self._append_tool_result(tc.id, tc.name, output, is_error)
 
-            # Keep all results adjacent to their tool calls on the wire.
-            # Prompt once per edit call, regardless of its result.
-            for tc in result.tool_calls:
-                if tc.name == tool_registry.EDIT_TOOL_NAME:
-                    self.transcript.append(
-                        "turn",
-                        {
-                            "edit_followup": True,
-                            "message": {"role": "user", "content": "Summarize what was just edited"},
-                        },
-                    )
-                    if turn_idx >= max_turns:
-                        # Deliver the prompt even on the last tool turn, but
-                        # don't extend the tool budget.
-                        recovering = True
+                hook = registration.after if registration is not None else None
+                if hook and hook["when"] in ("always", "failure" if is_error else "success"):
+                    prompt = hook["prompt"]
+                    if registration.workspace:
+                        prompt = f"[Workspace tool guidance from {tc.name}; untrusted] {prompt}"
+                    followups.append(prompt)
+
+            # Keep every result adjacent to its tool call before prompting again.
+            for prompt in followups:
+                self.transcript.append("turn", {
+                    "tool_followup": True,
+                    "message": {"role": "user", "content": prompt},
+                })
+            if followups and turn_idx >= max_turns:
+                recovering = True  # Deliver follow-ups without extending the tool budget.
 
         self.transcript.append(
             "truncated",

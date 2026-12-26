@@ -1,0 +1,23 @@
+{
+  "name": "repo_grep",
+  "brief": "Model tool to search workspace text for a literal string; store matches and return a search ID and file counts. Narrow the search if complete is false.",
+  "entrypoint": "builtin_tools.py:repo_grep",
+  "availability": "normal",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "pattern": {
+        "type": "string",
+        "description": "Case-sensitive single-line literal string; not a regex."
+      },
+      "path": {
+        "type": "string",
+        "description": "Workspace-relative file or directory; defaults to the root."
+      }
+    },
+    "required": [
+      "pattern"
+    ],
+    "additionalProperties": false
+  }
+}
