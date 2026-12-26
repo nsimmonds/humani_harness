@@ -69,7 +69,7 @@ def _downgrade_target() -> tuple[str, str]:
     return _profile_target("low_effort", "HUMANI_DOWNGRADE")
 
 
-SESSIONS_DIR = Path(".harness_sessions")
+SESSIONS_DIR = Path(".humani/sessions")
 # User-scope memory store path. Default (None) resolves to
 # `~/.humani/memory.db` inside MemoryStore via `_resolve_path`, honoring
 # $HUMANI_MEMORY_PATH if set. Memories here survive across repos.
@@ -116,6 +116,7 @@ def latest_session_path() -> Path | None:
 def default_session_path(backend: str) -> Path:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     short = uuid.uuid4().hex[:6]
+    SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
     return SESSIONS_DIR / f"{stamp}-{backend}-{short}.jsonl"
 
 

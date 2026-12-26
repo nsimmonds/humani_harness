@@ -23,15 +23,20 @@ venv/
 .idea/
 .vscode/
 
-# Session transcripts. Previously tracked so reviewers could inspect them;
-# in day-to-day use the live session's JSONL dirties the worktree on every
-# turn and fights `git pull --rebase`. Transcripts stay on disk locally
-# under .harness_sessions/ for /resume and /reveal; they just aren't
-# checked in anymore.
-.harness_sessions/
+# Humani per-repo state. Session transcripts dirty the worktree on every
+# turn and fight `git pull --rebase`, REPL history is user-personal, and
+# the sqlite memory store carries a running journal. Keep the workspace
+# tool manifests in `.humani/tools/` tracked separately.
+.humani/history
+.humani/history.multiline
+.humani/sessions/
+.humani/memory.db
+.humani/memory.db-journal
+.humani/memory.db-wal
+.humani/memory.db-shm
 
-# Local user-memory sqlite store. Per-workspace, contains facts the user
-# chose to persist; not meant to be shared across machines or in review.
+# Legacy paths kept for users who haven't moved to `.humani/` yet.
+.harness_sessions/
 .harness_memory.sqlite3
 .harness_memory.sqlite3-journal
 .harness_memory.sqlite3-wal

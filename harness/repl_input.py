@@ -7,6 +7,13 @@ from pathlib import Path
 from typing import Callable
 
 
+def _default_history_path() -> Path:
+    env = os.environ.get("HUMANI_HISTFILE")
+    if env:
+        return Path(env).expanduser()
+    return Path.cwd() / ".humani" / "history"
+
+
 def make_multiline_reader() -> tuple[Callable[[str], str], Path] | None:
     """Build a multiline editor for a terminal, leaving piped input alone."""
     if not (sys.stdin.isatty() and sys.stdout.isatty()) or os.environ.get("TERM") == "dumb":
@@ -19,8 +26,8 @@ def make_multiline_reader() -> tuple[Callable[[str], str], Path] | None:
         return None
 
     # FileHistory uses a different format from Readline. Keep both intact.
-    legacy = Path(os.environ.get("HUMANI_HISTFILE", "~/.humani_harness_history")).expanduser()
-    history = legacy.with_name(legacy.name + ".multiline")
+    base = _default_history_path()
+    history = base.with_name(base.name + ".multiline")
     history.parent.mkdir(parents=True, exist_ok=True)
 
     keys = KeyBindings()
@@ -55,7 +62,7 @@ def enable_line_editing(history_path: Path | None = None, max_history: int = 100
     if getattr(enable_line_editing, "_installed", False):
         return getattr(enable_line_editing, "_path", None)
 
-    path = history_path or Path(os.environ.get("HUMANI_HISTFILE", "~/.humani_harness_history")).expanduser()
+    path = history_path or _default_history_path()
     path.parent.mkdir(parents=True, exist_ok=True)
 
     try:
