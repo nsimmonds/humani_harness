@@ -54,16 +54,31 @@ def read_manifest(path: Path, *, raw: bytes | None = None) -> dict[str, Any]:
     if len(raw) > 32_768:
         raise ValueError('manifest exceeds 32 KiB')
     data = json.loads(raw)
-    required = {'name', 'brief', 'entrypoint', 'availability', 'parameters'}
-    if not isinstance(data, dict) or not required <= data.keys() or data.keys() - required - {'hooks', 'model'}:
-        raise ValueError('expected name, brief, entrypoint, availability, parameters and optional hooks')
-    name, brief, entrypoint = (data[key] for key in ('name', 'brief', 'entrypoint'))
+    required = {'name', 'brief', 'availability', 'parameters'}
+    if not isinstance(data, dict) or not required <= data.keys() or data.keys() - required - {
+        'hooks', 'model', 'entrypoint', 'prompt',
+    }:
+        raise ValueError('invalid tool manifest fields')
+    if len(data.keys() & {'entrypoint', 'prompt'}) != 1:
+        raise ValueError('expected exactly one of entrypoint or prompt')
+    name, brief = data['name'], data['brief']
     if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,63}', name):
         raise ValueError('invalid tool name')
     if not isinstance(brief, str) or not brief.strip() or not brief.isprintable() or len(brief) > 240:
         raise ValueError('brief must be a short printable line')
-    if not isinstance(entrypoint, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*\.py:[A-Za-z_][A-Za-z0-9_]*', entrypoint):
-        raise ValueError('entrypoint must be a sibling Python file and function')
+    if 'prompt' in data:
+        prompt = data['prompt']
+        if not isinstance(prompt, str) or not prompt.strip() or any(
+            not char.isprintable() and char not in '\n\r\t' for char in prompt
+        ):
+            raise ValueError('prompt must be nonblank text')
+    else:
+        entrypoint = data['entrypoint']
+        if not isinstance(entrypoint, str) or (
+            entrypoint != 'action:generate_image'
+            and not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*\.py:[A-Za-z_][A-Za-z0-9_]*', entrypoint)
+        ):
+            raise ValueError('entrypoint must be a sibling Python file and function or a supported action')
     if data['availability'] not in ('normal', 'plan', 'memory', 'results'):
         raise ValueError('invalid availability')
     parameters = data['parameters']
@@ -71,6 +86,10 @@ def read_manifest(path: Path, *, raw: bytes | None = None) -> dict[str, Any]:
         raise ValueError('parameters must be an object schema')
     if 'model' in data:
         _validate_model(data['model'])
+    if data.get('entrypoint') == 'action:generate_image' and data.get('model') != {
+        'backend': 'openai', 'name': 'gpt-image-1',
+    }:
+        raise ValueError('image generation requires model openai:gpt-image-1')
     hooks = data.get('hooks', {})
     if not isinstance(hooks, dict) or hooks.keys() - {'before', 'after'}:
         raise ValueError('expected before and/or after hooks')

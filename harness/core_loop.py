@@ -105,6 +105,7 @@ class HarnessLoop:
         self.repo_root = repo_root.resolve()
         self.workspace_tools = tool_registry.discover_workspace_tools(self.repo_root)
         self.workspace_tool_trust: dict[str, tuple[tuple[Path, str], ...]] = {}
+        self.approve_workspace_tool: Callable[[str, tuple[tuple[Path, str], ...]], bool] | None = None
         self.adapter = adapter
         self.transcript = transcript
         self.rules_loader = rules_loader
@@ -534,6 +535,21 @@ class HarnessLoop:
             return f"Subagent failed: {child.error}", True
         return child.text or "(no findings returned)", False
 
+    def _ensure_workspace_tool_trusted(self, name: str, tool: tool_registry.ToolRegistration) -> str | None:
+        from .custom_tools import trust_matches
+
+        files = tool.trust_files
+        if self.workspace_tool_trust.get(name) == files and trust_matches(tool, files):
+            return None
+        if not trust_matches(tool, files):
+            return f"Workspace tool {name}: files changed; use /reload and review them again."
+        if self.approve_workspace_tool is None or not self.approve_workspace_tool(name, files):
+            return f"Workspace tool {name}: not trusted; approval required."
+        if not trust_matches(tool, files):
+            return f"Workspace tool {name}: files changed during confirmation; use /reload."
+        self.workspace_tool_trust[name] = files
+        return None
+
     def _dispatch_tool(
         self,
         name: str,
@@ -546,6 +562,10 @@ class HarnessLoop:
             if self.plan_mode:
                 return "Plan mode allows only the read-only subagent tool.", True
             return f"Unknown tool: {name}", True
+        if tool.workspace:
+            error = self._ensure_workspace_tool_trusted(name, tool)
+            if error is not None:
+                return error, True
         return tool.handler(self, arguments, source_event_id)
 
     def _repo_search(self, name: str, arguments: dict[str, Any]) -> tuple[str, bool]:

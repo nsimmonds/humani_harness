@@ -136,8 +136,9 @@ def _run_approval_prompt(
     *,
     header: str,
     on_edit=None,
+    default_yes: bool = True,
 ) -> bool:
-    """Shared [Y/n/(e)dit] prompt used by every approval kind.
+    """Shared single-key prompt used by interactive approvals.
 
     Prints `header`, reads a single key, and returns True/False. If `on_edit`
     is provided and the user chose `e`, it's called with no args and its
@@ -150,9 +151,10 @@ def _run_approval_prompt(
     poller and the raw-mode read don't race for stdin bytes.
     """
     palette = state.palette
-    prompt = palette.approval(
-        "[Y/n/(e)dit permissions]: " if on_edit is not None else "[Y/n]: "
-    )
+    choices = "Y/n" if default_yes else "y/N"
+    if on_edit is not None:
+        choices += "/(e)dit permissions"
+    prompt = palette.approval(f"[{choices}]: ")
     poller = state.poller
     pause_ctx = poller.paused() if poller is not None else contextlib.nullcontext()
     try:
@@ -167,9 +169,9 @@ def _run_approval_prompt(
                 # EOF / closed stdin: deny. A disconnected stdin must
                 # never silently approve, "default yes" or not.
                 return False
-            if ans in ("y", "Y", "\r", "\n", ""):
+            if ans in ("y", "Y") or (default_yes and ans in ("\r", "\n", "")):
                 return True
-            if ans in ("n", "N"):
+            if ans in ("n", "N", "\r", "\n", ""):
                 print(palette.info("Denied."))
                 return False
             if ans in ("e", "E") and on_edit is not None:
@@ -440,9 +442,16 @@ def handle_session(state: ReplState) -> None:
     ))
 
 
-def handle_trust_tool(state: ReplState, name: str) -> None:
-    from .custom_tools import trust_matches
+def _workspace_tool_approver(state: ReplState):
+    def approve(name: str, files: tuple[tuple[Path, str], ...]) -> bool:
+        header = [f"Trust {name!r} for this session? The tool runs with your user permissions."]
+        header.extend(f"  {str(path)!r}  SHA-256: {digest}" for path, digest in files)
+        return _run_approval_prompt(state, header="\n".join(header), default_yes=False)
 
+    return approve
+
+
+def handle_trust_tool(state: ReplState, name: str) -> None:
     if state.loop.plan_mode:
         print(state.palette.info("Exit plan mode before trusting a workspace tool."))
         return
@@ -450,22 +459,10 @@ def handle_trust_tool(state: ReplState, name: str) -> None:
     if tool is None:
         print(state.palette.info("Unknown workspace tool. Use /reload after adding a manifest."))
         return
-    files = tool.trust_files
-    if not trust_matches(tool, files):
-        print(state.palette.error("Workspace tool files changed. Run /reload and review them again."))
+    error = state.loop._ensure_workspace_tool_trusted(name, tool)
+    if error is not None:
+        print(state.palette.error(error))
         return
-    print(f"Trust {name!r} for this session? The tool runs with your user permissions.")
-    for path, digest in files:
-        print(f"  {str(path)!r}  SHA-256: {digest}")
-    print("Trust this version? [y/N] ", end="", flush=True)
-    if _read_approval_key() not in ("y", "Y"):
-        print("\nTrust not granted.")
-        return
-    print()
-    if not trust_matches(tool, files):
-        print(state.palette.error("Workspace tool files changed during confirmation. Run /reload."))
-        return
-    state.loop.workspace_tool_trust[name] = files
     print(state.palette.ok(f"Trusted {name} for this session."))
 
 
@@ -518,6 +515,7 @@ def handle_reload(state: ReplState) -> None:
         if hasattr(progress, "reveal_scratch") and hasattr(state.progress, "reveal_scratch"):
             progress.reveal_scratch = state.progress.reveal_scratch
         new_loop.workspace_tool_trust.update(getattr(state.loop, "workspace_tool_trust", {}))
+        new_loop.approve_workspace_tool = _workspace_tool_approver(state)
         new_loop.on_event = state.progress = progress
         state.store = new_loop.transcript
         state.loop = new_loop
@@ -1529,6 +1527,7 @@ def _build_repl_state(
         approve_fn=approve_fn,
         loop=loop,
     )
+    state.loop.approve_workspace_tool = _workspace_tool_approver(state)
     if not auto_approve:
         state.approve_fn = make_approver(state)
         state.loop.approve_command = state.approve_fn
