@@ -238,6 +238,8 @@ The handler takes `(context, arguments, source_event_id)` and returns `(content,
 
 Valid manifests appear at startup or after `/reload`. Invalid or old executable-style manifests are skipped with a warning. In normal mode, a valid workspace tool with the same name as a built-in replaces its schema, handler, and hooks. A blocked override does not fall back to the built-in. Workspace tools do not run in plan mode, and discovery never runs workspace code.
 
+Before approval, the model sees only the workspace tool name, a generic approval notice, and an empty parameter schema. The manifest description, parameter definitions, and before-hook are shown only for the approved version. Denied or stale calls do not add after-hooks to the conversation.
+
 The first call to a workspace tool prompts you to review and approve its manifest and, when present, its Python entrypoint. Press `y` to run the pending call and trust that exact version for the current session. You can also approve it in advance with `/trust-tool <name>`. Trust survives `/reload` but is not saved across restarts. If a file changes, calls are blocked until you reload and approve the new version. Workspace Python handlers run in a separate process with your user permissions, not in a security sandbox. The fingerprints do not cover code or data loaded at runtime.
 
 ## Interactive REPL commands

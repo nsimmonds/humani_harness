@@ -556,6 +556,7 @@ class HarnessLoop:
         arguments: dict[str, Any],
         *,
         source_event_id: str | None = None,
+        on_workspace_dispatch: Callable[[tool_registry.ToolRegistration], None] | None = None,
     ) -> tuple[str, bool]:
         tool = tool_registry.enabled_tools(self).get(name)
         if tool is None:
@@ -566,6 +567,8 @@ class HarnessLoop:
             error = self._ensure_workspace_tool_trusted(name, tool)
             if error is not None:
                 return error, True
+            if on_workspace_dispatch is not None:
+                on_workspace_dispatch(tool)
         return tool.handler(self, arguments, source_event_id)
 
     def _repo_search(self, name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
@@ -919,6 +922,11 @@ class HarnessLoop:
             followups = []
             for tc in result.tool_calls:
                 registration = tool_registry.enabled_tools(self).get(tc.name)
+                workspace_dispatches: list[tool_registry.ToolRegistration] = []
+                dispatch_kwargs = (
+                    {"on_workspace_dispatch": workspace_dispatches.append}
+                    if registration is not None and registration.workspace else {}
+                )
                 # Every tool_use MUST be followed by a tool_result on disk --
                 # otherwise the next step() rebuilds a transcript the
                 # Anthropic API refuses ("tool_use ids were found without
@@ -929,6 +937,7 @@ class HarnessLoop:
                     output, is_error = self._dispatch_tool(
                         tc.name, tc.arguments,
                         source_event_id=assistant_event.event_id,
+                        **dispatch_kwargs,
                     )
                 except KeyboardInterrupt:
                     self._append_tool_result(
@@ -942,6 +951,12 @@ class HarnessLoop:
                     is_error = True
                 self._append_tool_result(tc.id, tc.name, output, is_error)
 
+                if registration is not None and registration.workspace:
+                    registration = workspace_dispatches[0] if workspace_dispatches else None
+                    if registration is not None and not tool_registry.workspace_tool_is_trusted(
+                        self, tc.name, registration,
+                    ):
+                        registration = None
                 hook = registration.after if registration is not None else None
                 if hook and hook["when"] in ("always", "failure" if is_error else "success"):
                     prompt = hook["prompt"]

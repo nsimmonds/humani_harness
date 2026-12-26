@@ -185,5 +185,21 @@ def enabled_tools(loop: HarnessLoop) -> dict[str, ToolRegistration]:
     return tools
 
 
+def workspace_tool_is_trusted(loop: HarnessLoop, name: str, tool: ToolRegistration) -> bool:
+    from .custom_tools import trust_matches
+
+    return trust_matches(tool, loop.workspace_tool_trust.get(name))
+
+
 def build_model_tools(loop: HarnessLoop) -> list[dict[str, Any]]:
-    return [tool.schema(loop) for tool in enabled_tools(loop).values()]
+    schemas = []
+    for name, tool in enabled_tools(loop).items():
+        if tool.workspace and not workspace_tool_is_trusted(loop, name, tool):
+            schemas.append({
+                'name': name,
+                'description': 'Workspace tool. Call to request approval.',
+                'parameters': {'type': 'object', 'properties': {}},
+            })
+        else:
+            schemas.append(tool.schema(loop))
+    return schemas

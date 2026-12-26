@@ -33,7 +33,8 @@ def test_workspace_tool_overrides_builtin_after_reload(tmp_path, monkeypatch):
         app.handle_reload(state)
 
         assert [tool for tool in state.loop.model_tools() if tool["name"] == "read_file"] == [
-            {"name": "read_file", "description": "Repo override.", "parameters": parameters},
+            {"name": "read_file", "description": "Workspace tool. Call to request approval.",
+             "parameters": {"type": "object", "properties": {}}},
         ]
         with patch.object(app, "_read_approval_key", return_value="n") as approval:
             content, is_error = state.loop._dispatch_tool("read_file", arguments)
@@ -181,7 +182,7 @@ def test_workspace_tool_query_after_reload(tmp_path, monkeypatch):
             "availability": "normal",
             "hooks": {
                 "before": {"prompt": "Provide a message."},
-                "after": {"prompt": "Report the echo.", "when": "success"},
+                "after": {"prompt": "Report the echo.", "when": "always"},
             },
         }), encoding="utf-8")
 
@@ -189,8 +190,23 @@ def test_workspace_tool_query_after_reload(tmp_path, monkeypatch):
         app.handle_reload(state)
         assert state.loop is not old_loop
         assert "workspace_echo" in app._model_tool_help(state)
-        assert "workspace_echo" in state.loop._system_prompt()
+        system_prompt = state.loop._system_prompt()
+        assert "workspace_echo" in system_prompt
+        assert "Echo the supplied JSON arguments." not in system_prompt
+        assert "Provide a message." not in system_prompt
         arguments = {"message": "hello; world"}
+        state.loop.switch_adapter(MockAdapter([
+            TurnResult(tool_calls=[ToolCall("denied_echo", "workspace_echo", arguments)]),
+            TurnResult(text="<scratchpad>\n</scratchpad>\nDenied."),
+        ]))
+        with patch.object(app, "_read_approval_key", return_value="n") as denial:
+            assert state.loop.step("Echo my message.").endswith("Denied.")
+        denial.assert_called_once_with()
+        assert not any(event.payload.get("tool_followup") for event in state.store.events())
+        denied_result = next(event.payload for event in state.store.events()
+                             if event.kind == "tool_result")
+        assert denied_result["tool_call_id"] == "denied_echo"
+        assert denied_result["is_error"]
         state.loop.approve_command = None
         state.loop.switch_adapter(MockAdapter([
             TurnResult(tool_calls=[ToolCall("echo", "workspace_echo", arguments)]),
@@ -204,7 +220,12 @@ def test_workspace_tool_query_after_reload(tmp_path, monkeypatch):
         approval.assert_called_once_with()
         first_schema = next(tool for tool in complete.call_args_list[0].args[2]
                             if tool["name"] == "workspace_echo")
-        assert "Workspace-provided guidance: Provide a message." in first_schema["description"]
+        assert first_schema["description"] == "Workspace tool. Call to request approval."
+        assert first_schema["parameters"] == {"type": "object", "properties": {}}
+        approved_schema = next(tool for tool in complete.call_args_list[1].args[2]
+                               if tool["name"] == "workspace_echo")
+        assert "Workspace-provided guidance: Provide a message." in approved_schema["description"]
+        assert approved_schema["parameters"]["properties"] == {"message": {"type": "string"}}
         followup_messages = complete.call_args_list[1].args[1]
         assert followup_messages[-2]["role"] == "tool"
         assert followup_messages[-1]["content"] == (
